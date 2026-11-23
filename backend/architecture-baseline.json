@@ -3887,6 +3887,13 @@
     },
     {
       "imported_module": "",
+      "normalized_location": "function:OpenAICompatibleProvider.analyze",
+      "rule_id": "complexity_function_warning",
+      "source_path": "backend/app/providers/analysis.py",
+      "symbol_or_call": "OpenAICompatibleProvider.analyze"
+    },
+    {
+      "imported_module": "",
       "normalized_location": "function:_decode_body",
       "rule_id": "complexity_function_warning",
       "source_path": "backend/app/services/safe_fetcher.py",

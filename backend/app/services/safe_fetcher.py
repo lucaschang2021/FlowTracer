@@ -34,7 +34,7 @@ _METADATA_HOSTS = frozenset(
 _RSS_TYPES = frozenset(
     {"application/rss+xml", "application/atom+xml", "application/xml", "text/xml"}
 )
-_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml", "application/pdf"})
 
 
 class Resolver(Protocol):
@@ -384,7 +384,8 @@ async def default_transport(
         request = (
             f"GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {USER_AGENT}\r\n"
             "Accept: application/rss+xml, application/atom+xml, application/xml, text/xml, "
-            "text/html, application/xhtml+xml\r\nAccept-Encoding: gzip, deflate\r\n"
+            "text/html, application/xhtml+xml, application/pdf\r\n"
+            "Accept-Encoding: gzip, deflate\r\n"
             "Connection: close\r\n\r\n"
         )
         writer.write(request.encode("ascii"))

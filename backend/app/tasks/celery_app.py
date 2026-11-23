@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.schedules import crontab
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -55,6 +56,10 @@ celery_app.conf.update(
         "dispatch-notifications": {
             "task": "flowtracer.tasks.notifications.dispatch_notifications",
             "schedule": 60.0,
+        },
+        "dispatch-daily-webhook-digests": {
+            "task": "flowtracer.tasks.notifications.dispatch_daily_webhook_digests",
+            "schedule": crontab(hour=1, minute=0),
         },
         "dispatch-opportunity-evaluations": {
             "task": "flowtracer.tasks.opportunity.dispatch_opportunity_evaluations",

@@ -45,6 +45,17 @@ import type {
   OpportunityRecommendation,
   OpportunityScore,
   OpportunityStatus,
+  PresetApplyResult,
+  PresetCatalog,
+  PresetCatalogItem,
+  PresetLanguage,
+  PresetQuery,
+  PresetRegion,
+  PresetSourceItem,
+  WebhookConfig,
+  WebhookConfigInput,
+  WebhookProvider,
+  WebhookTestResult,
 } from './product';
 
 export const WEB_REFRESH_STORAGE_KEY = 'flowtracer.web.refresh_token.v1';
@@ -99,6 +110,10 @@ const OPPORTUNITY_RECOMMENDATIONS = new Set<OpportunityRecommendation>([
 const NOTIFICATION_STATUSES = new Set<NotificationStatus>(['unread', 'read']);
 const NOTIFICATION_PRIORITIES = new Set<NotificationPriority>(['normal', 'high', 'critical']);
 const NOTIFICATION_KINDS = new Set<NotificationKind>(['intelligence', 'opportunity']);
+const PRESET_REGIONS = new Set<PresetRegion>(['global', 'us', 'eu', 'un', 'cn']);
+const PRESET_LANGUAGES = new Set<PresetLanguage>(['zh', 'en', 'bilingual']);
+const WEBHOOK_PROVIDERS = new Set<WebhookProvider>(['feishu', 'dingtalk', 'wecom', 'slack', 'discord', 'generic']);
+const PRESET_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 
 type RawUser = {
   id: string;
@@ -308,6 +323,65 @@ type RawNotification = {
 type RawNotificationReadAll = {
   updated_count: number;
   read_at: string;
+};
+
+type RawPresetSource = {
+  id: string;
+  name_zh: string;
+  name_en: string;
+  url: string;
+  source_type: 'rss' | 'url';
+  source_family: SourceFamily;
+  region: PresetRegion;
+  language: PresetLanguage;
+  poll_interval_minutes: number;
+};
+
+type RawPresetItem = {
+  id: string;
+  name_zh: string;
+  name_en: string;
+  description_zh: string;
+  description_en: string;
+  region: PresetRegion;
+  language: PresetLanguage;
+  radar_type: RadarType;
+  categories: string[];
+  keywords: string[];
+  sources: RawPresetSource[];
+};
+
+type RawPresetCatalog = {
+  items: RawPresetItem[];
+  total: number;
+};
+
+type RawPresetApplyResult = {
+  preset_id: string;
+  radar_id: string;
+  radar_name: string;
+  sources_created: number;
+  sources_reused: number;
+  sources_bound: number;
+};
+
+type RawWebhookConfig = {
+  configured: boolean;
+  provider: WebhookProvider | null;
+  masked_target: string | null;
+  language: PresetLanguage;
+  enabled: boolean;
+  min_score: number;
+  daily_digest_enabled: boolean;
+  last_sent_at: string | null;
+  last_error_code: string | null;
+};
+
+type RawWebhookTestResult = {
+  delivered: boolean;
+  provider: WebhookProvider;
+  status_code: number | null;
+  error_code: string | null;
 };
 
 type HttpResult = {
@@ -795,6 +869,105 @@ function mapNotification(raw: RawNotification): NotificationItem {
   };
 }
 
+function validatePresetId(value: string): string {
+  if (typeof value !== 'string' || !PRESET_ID_PATTERN.test(value)) {
+    throw localError('invalid_input', 'Preset identity is outside the frozen contract');
+  }
+  return value;
+}
+
+function mapPresetSource(raw: RawPresetSource): PresetSourceItem {
+  if (
+    !raw ||
+    typeof raw.id !== 'string' ||
+    !PRESET_ID_PATTERN.test(raw.id) ||
+    typeof raw.name_zh !== 'string' ||
+    typeof raw.name_en !== 'string' ||
+    typeof raw.url !== 'string' ||
+    (raw.source_type !== 'rss' && raw.source_type !== 'url') ||
+    !SOURCE_FAMILIES.has(raw.source_family) ||
+    !PRESET_REGIONS.has(raw.region) ||
+    !PRESET_LANGUAGES.has(raw.language) ||
+    !Number.isInteger(raw.poll_interval_minutes) ||
+    raw.poll_interval_minutes < 15 ||
+    raw.poll_interval_minutes > 10080
+  ) {
+    throw localError('invalid_response', 'Backend returned an invalid preset source');
+  }
+  return {
+    id: raw.id,
+    nameZh: raw.name_zh,
+    nameEn: raw.name_en,
+    url: raw.url,
+    sourceType: raw.source_type,
+    sourceFamily: raw.source_family,
+    region: raw.region,
+    language: raw.language,
+    pollIntervalMinutes: raw.poll_interval_minutes,
+  };
+}
+
+function mapPresetItem(raw: RawPresetItem): PresetCatalogItem {
+  if (
+    !raw ||
+    typeof raw.id !== 'string' ||
+    !PRESET_ID_PATTERN.test(raw.id) ||
+    typeof raw.name_zh !== 'string' ||
+    typeof raw.name_en !== 'string' ||
+    typeof raw.description_zh !== 'string' ||
+    typeof raw.description_en !== 'string' ||
+    !PRESET_REGIONS.has(raw.region) ||
+    !PRESET_LANGUAGES.has(raw.language) ||
+    !RADAR_TYPES.has(raw.radar_type) ||
+    !Array.isArray(raw.categories) ||
+    !Array.isArray(raw.keywords) ||
+    !Array.isArray(raw.sources)
+  ) {
+    throw localError('invalid_response', 'Backend returned an invalid preset template');
+  }
+  return {
+    id: raw.id,
+    nameZh: raw.name_zh,
+    nameEn: raw.name_en,
+    descriptionZh: raw.description_zh,
+    descriptionEn: raw.description_en,
+    region: raw.region,
+    language: raw.language,
+    radarType: raw.radar_type,
+    categories: raw.categories,
+    keywords: raw.keywords,
+    sources: raw.sources.map(mapPresetSource),
+  };
+}
+
+function mapWebhookConfig(raw: RawWebhookConfig): WebhookConfig {
+  if (
+    !raw ||
+    typeof raw.configured !== 'boolean' ||
+    (raw.provider !== null && !WEBHOOK_PROVIDERS.has(raw.provider)) ||
+    (raw.masked_target !== null && typeof raw.masked_target !== 'string') ||
+    !PRESET_LANGUAGES.has(raw.language) ||
+    typeof raw.enabled !== 'boolean' ||
+    !Number.isInteger(raw.min_score) ||
+    raw.min_score < 0 ||
+    raw.min_score > 100 ||
+    typeof raw.daily_digest_enabled !== 'boolean'
+  ) {
+    throw localError('invalid_response', 'Backend returned an invalid webhook configuration');
+  }
+  return {
+    configured: raw.configured,
+    provider: raw.provider,
+    maskedTarget: raw.masked_target ?? null,
+    language: raw.language,
+    enabled: raw.enabled,
+    minScore: raw.min_score,
+    dailyDigestEnabled: raw.daily_digest_enabled,
+    lastSentAt: raw.last_sent_at ?? null,
+    lastErrorCode: raw.last_error_code ?? null,
+  };
+}
+
 export function createWebApi(options?: WebApiOptions) {
   let generation = 0;
   let accessToken: string | null = null;
@@ -870,7 +1043,7 @@ export function createWebApi(options?: WebApiOptions) {
   };
 
   const send = async (
-    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     opts?: {
       body?: Record<string, unknown>;
@@ -985,7 +1158,7 @@ export function createWebApi(options?: WebApiOptions) {
   };
 
   const protectedRaw = async (
-    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     opts?: { body?: Record<string, unknown>; idempotencyKey?: string },
   ): Promise<{ response: HttpResult; gen: number }> => {
@@ -1018,7 +1191,7 @@ export function createWebApi(options?: WebApiOptions) {
   };
 
   const protectedJson = async <T>(
-    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     opts?: { body?: Record<string, unknown>; expectedStatus?: number },
   ): Promise<{ data: T; gen: number }> => {
@@ -1626,6 +1799,138 @@ export function createWebApi(options?: WebApiOptions) {
       return {
         updatedCount: data.updated_count,
         readAt: data.read_at,
+      };
+    },
+
+    async presets(query?: PresetQuery): Promise<PresetCatalog> {
+      const params = new URLSearchParams();
+      if (query?.region) {
+        if (!PRESET_REGIONS.has(query.region)) {
+          throw localError('invalid_input', 'Preset region filter is outside the frozen contract');
+        }
+        params.set('region', query.region);
+      }
+      if (query?.language) {
+        if (!PRESET_LANGUAGES.has(query.language)) {
+          throw localError('invalid_input', 'Preset language filter is outside the frozen contract');
+        }
+        params.set('language', query.language);
+      }
+      const suffix = params.toString();
+      const { data } = await protectedJson<RawPresetCatalog>('GET', suffix ? `presets?${suffix}` : 'presets', {
+        expectedStatus: 200,
+      });
+      if (!data || !Array.isArray(data.items) || !Number.isInteger(data.total) || data.total < 0 || data.items.length > data.total) {
+        throw localError('invalid_response', 'Backend returned an invalid preset catalog');
+      }
+      return {
+        items: data.items.map(mapPresetItem),
+        total: data.total,
+      };
+    },
+
+    async applyPreset(presetId: string, language: PresetLanguage = 'bilingual'): Promise<PresetApplyResult> {
+      const id = validatePresetId(presetId);
+      if (!PRESET_LANGUAGES.has(language)) {
+        throw localError('invalid_input', 'Preset language is outside the frozen contract');
+      }
+      const { data } = await protectedJson<RawPresetApplyResult>('POST', `presets/${id}/apply`, {
+        body: { language },
+        expectedStatus: 201,
+      });
+      if (
+        !data ||
+        data.preset_id !== id ||
+        typeof data.radar_name !== 'string' ||
+        !Number.isInteger(data.sources_created) ||
+        data.sources_created < 0 ||
+        !Number.isInteger(data.sources_reused) ||
+        data.sources_reused < 0 ||
+        !Number.isInteger(data.sources_bound) ||
+        data.sources_bound < 0
+      ) {
+        throw localError('invalid_response', 'Backend returned an invalid preset apply result');
+      }
+      const radarId = canonicalUuid(data.radar_id, 'Radar identity');
+      return {
+        presetId: data.preset_id,
+        radarId,
+        radarName: data.radar_name,
+        sourcesCreated: data.sources_created,
+        sourcesReused: data.sources_reused,
+        sourcesBound: data.sources_bound,
+      };
+    },
+
+    async webhookConfig(): Promise<WebhookConfig> {
+      const { data } = await protectedJson<RawWebhookConfig>('GET', 'webhooks/config', { expectedStatus: 200 });
+      return mapWebhookConfig(data);
+    },
+
+    async saveWebhookConfig(input: WebhookConfigInput): Promise<WebhookConfig> {
+      if (
+        !WEBHOOK_PROVIDERS.has(input.provider) ||
+        !PRESET_LANGUAGES.has(input.language) ||
+        typeof input.enabled !== 'boolean' ||
+        typeof input.dailyDigestEnabled !== 'boolean' ||
+        !Number.isInteger(input.minScore) ||
+        input.minScore < 0 ||
+        input.minScore > 100
+      ) {
+        throw localError('invalid_input', 'Webhook configuration is outside the frozen contract');
+      }
+      const body: Record<string, unknown> = {
+        provider: input.provider,
+        language: input.language,
+        enabled: input.enabled,
+        min_score: input.minScore,
+        daily_digest_enabled: input.dailyDigestEnabled,
+      };
+      if (input.webhookUrl !== undefined && input.webhookUrl !== null) {
+        const trimmedUrl = input.webhookUrl.trim();
+        if (trimmedUrl.length > 0) {
+          if (trimmedUrl.length > 2048) {
+            throw localError('invalid_input', 'Webhook URL exceeds maximum length');
+          }
+          let parsed: URL;
+          try {
+            parsed = new URL(trimmedUrl);
+          } catch {
+            throw localError('invalid_input', 'Webhook URL is invalid');
+          }
+          if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) {
+            throw localError('invalid_input', 'Webhook URL must use HTTPS without embedded credentials');
+          }
+          body.webhook_url = trimmedUrl;
+        }
+      }
+      const { data } = await protectedJson<RawWebhookConfig>('PUT', 'webhooks/config', {
+        body,
+        expectedStatus: 200,
+      });
+      return mapWebhookConfig(data);
+    },
+
+    async deleteWebhookConfig(): Promise<void> {
+      await protectedNoContent('DELETE', 'webhooks/config');
+    },
+
+    async testWebhook(): Promise<WebhookTestResult> {
+      const { data } = await protectedJson<RawWebhookTestResult>('POST', 'webhooks/test', { expectedStatus: 200 });
+      if (
+        !data ||
+        typeof data.delivered !== 'boolean' ||
+        !WEBHOOK_PROVIDERS.has(data.provider) ||
+        (data.status_code !== null && !Number.isInteger(data.status_code)) ||
+        (data.error_code !== null && typeof data.error_code !== 'string')
+      ) {
+        throw localError('invalid_response', 'Backend returned an invalid webhook test response');
+      }
+      return {
+        delivered: data.delivered,
+        provider: data.provider,
+        statusCode: data.status_code ?? null,
+        errorCode: data.error_code ?? null,
       };
     },
 

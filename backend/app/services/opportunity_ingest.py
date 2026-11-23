@@ -17,7 +17,7 @@ from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domains.opportunity_policy import PROFILE_VERSION
+from app.domains.policy_tender_grant_policy import resolve_opportunity_profile
 from app.models.entities import Source, SourceFamily
 from app.models.evidence import AcquisitionSnapshot
 from app.models.opportunity import OpportunityItem
@@ -25,6 +25,22 @@ from app.services.change_tracking import EvidenceResult, EvidenceWrite
 from app.services.opportunity_facts import extract_opportunity_facts
 
 LIFECYCLE_CHANGE_TYPES = frozenset({"created", "content_changed", "removed"})
+_INGESTIBLE_FAMILIES = frozenset({SourceFamily.OPPORTUNITY, SourceFamily.POLICY})
+
+
+def profile_version_for_source(source: Source) -> str:
+    """Resolve persisted item profile_version for an ingestible source.
+
+    Preserves ``freelance-v1`` as the default for legacy ``opportunity`` sources
+    while selecting ``policy-tender-grant-v1`` for ``policy`` sources or explicit
+    source config overrides.
+    """
+    family = getattr(source.source_family, "value", str(source.source_family))
+    return resolve_opportunity_profile(
+        source_family=family,
+        source_config=source.config,
+        policy_profile_enabled=source.source_family == SourceFamily.POLICY,
+    )
 
 
 async def record_opportunity_items(
@@ -34,10 +50,10 @@ async def record_opportunity_items(
     evidence: EvidenceResult,
     body: bytes | None,
 ) -> int:
-    """Advance opportunity items for one observation of an opportunity source.
+    """Advance opportunity items for one observation of an opportunity or policy source.
 
     Returns the number of items created, refreshed or marked removed."""
-    if source.source_family != SourceFamily.OPPORTUNITY:
+    if source.source_family not in _INGESTIBLE_FAMILIES:
         return 0
     affected = 0
     for write in evidence.writes:
@@ -59,7 +75,8 @@ async def _observed_at(session: AsyncSession, write: EvidenceWrite) -> datetime:
 async def _insert_item(
     session: AsyncSession, *, source: Source, write: EvidenceWrite, body: bytes | None
 ) -> int:
-    extracted = extract_opportunity_facts(write.candidate, body)
+    profile_version = profile_version_for_source(source)
+    extracted = extract_opportunity_facts(write.candidate, body, profile_version=profile_version)
     if extracted is None:
         return 0
     facts = extracted.facts
@@ -72,7 +89,7 @@ async def _insert_item(
             source_id=source.id,
             artifact_id=write.artifact_id,
             snapshot_id=write.snapshot_id,
-            profile_version=PROFILE_VERSION,
+            profile_version=profile_version,
             title=facts.title or "",
             platform=facts.platform,
             description=facts.description or "",
@@ -109,11 +126,13 @@ async def _refresh_item(
     )
     if item is None:
         return await _insert_item(session, source=source, write=write, body=body)
-    extracted = extract_opportunity_facts(write.candidate, body)
+    profile_version = profile_version_for_source(source)
+    extracted = extract_opportunity_facts(write.candidate, body, profile_version=profile_version)
     if extracted is None:
         return 0
     facts = extracted.facts
     item.snapshot_id = write.snapshot_id
+    item.profile_version = profile_version
     item.title = facts.title or ""
     item.platform = facts.platform
     item.description = facts.description or ""

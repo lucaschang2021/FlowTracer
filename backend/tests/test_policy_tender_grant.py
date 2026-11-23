@@ -1053,6 +1053,10 @@ class TestBackwardCompatibilityAndPurity:
             "backend/app/domains/policy_tender_grant_policy.py",
             "backend/app/domains/opportunity_policy.py",
             "backend/app/services/opportunity_evaluation.py",
+            "backend/app/services/opportunity_ingest.py",
+            "backend/app/services/opportunity_facts.py",
+            "backend/app/services/pdf_parser.py",
+            "backend/app/services/acquisition_parsers.py",
             "backend/app/providers/opportunity.py",
         )
         modules = [
@@ -1062,3 +1066,302 @@ class TestBackwardCompatibilityAndPurity:
         assert findings == []
         assert all(metric.lines < 600 for metric in metrics)
         assert all(lines < 80 for metric in metrics for _name, lines in metric.functions)
+
+
+class TestWave2IngestFactsAndProviderHardening:
+    def test_bilingual_deadline_and_budget_and_metadata_extraction(self) -> None:
+        from app.services.acquisition_types import RawCandidate
+        from app.services.opportunity_facts import (
+            extract_bilingual_budget,
+            extract_bilingual_deadline,
+            extract_opportunity_facts,
+        )
+
+        # CN/EN deadlines
+        assert extract_bilingual_deadline("申报截止时间\uff1a2026年12月31日") == datetime(
+            2026, 12, 31, 23, 59, 59, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("截止时间: 2026-12-31 17:30") == datetime(
+            2026, 12, 31, 17, 30, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("请于2026年11月15日前提交申请材料") == datetime(
+            2026, 11, 15, 23, 59, 59, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: Dec 31, 2026") == datetime(
+            2026, 12, 31, 23, 59, 59, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Closing Date: 15 November 2026") == datetime(
+            2026, 11, 15, 23, 59, 59, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Valid through: 2026-10-30") == datetime(
+            2026, 10, 30, 23, 59, 59, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: 2026-02-31") is None
+
+        # CN/EN budgets
+        assert extract_bilingual_budget("采购预算500万元") == (
+            Decimal("5000000.00"),
+            Decimal("5000000.00"),
+            "CNY",
+        )
+        assert extract_bilingual_budget("最高资助200万元") == (None, Decimal("2000000.00"), "CNY")
+        assert extract_bilingual_budget("资助额度100-500万元") == (
+            Decimal("1000000.00"),
+            Decimal("5000000.00"),
+            "CNY",
+        )
+        assert extract_bilingual_budget("项目金额 ¥1,200,000") == (
+            Decimal("1200000.00"),
+            Decimal("1200000.00"),
+            "CNY",
+        )
+        assert extract_bilingual_budget("Grant award USD 250,000") == (
+            Decimal("250000.00"),
+            Decimal("250000.00"),
+            "USD",
+        )
+        assert extract_bilingual_budget("Funding ceiling EUR 1.5M") == (
+            Decimal("1500000.00"),
+            Decimal("1500000.00"),
+            "EUR",
+        )
+        assert extract_bilingual_budget("up to $500K for SMEs") == (
+            None,
+            Decimal("500000.00"),
+            "USD",
+        )
+        # Non-monetary population count must NOT false-match as CNY budget.
+        assert extract_bilingual_budget("覆盖服务人口500万居民") == (None, None, None)
+
+        # Full candidate extraction preserves metadata + bilingual fields.
+        cand = RawCandidate(
+            external_id="cn-policy-1",
+            canonical_url="https://www.ccgp.gov.cn/notice/ai-2026",
+            raw_text=(
+                "采购人\uff1a北京市科技委员会\n"
+                "适用地区: CN-BJ\n"
+                "采购预算: 500万元\n"
+                "截止时间\uff1a2026-12-31\n"
+                "资格要求: 面向中小企业和高新技术企业开放。"
+            ),
+            content_type="text/html; charset=utf-8",
+            title="北京市人工智能算力平台政府采购公告",
+        )
+        extracted = extract_opportunity_facts(cand, None, profile_version=POLICY_PROFILE_VERSION)
+        assert extracted is not None
+        assert extracted.facts.currency == "CNY"
+        assert extracted.facts.budget_max == Decimal("5000000.00")
+        assert extracted.facts.deadline == datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC)
+        assert extracted.client_metadata["issuing_agency"] == "北京市科技委员会"
+        assert extracted.client_metadata["region"] == "CN-BJ"
+        assert "中小企业" in extracted.client_metadata["eligibility_keywords"]
+        assert "高新技术企业" in extracted.client_metadata["eligibility_keywords"]
+
+    @pytest.mark.asyncio
+    async def test_opportunity_ingest_admits_policy_sources_with_dynamic_profile_version(
+        self,
+    ) -> None:
+        from sqlalchemy.engine import CursorResult
+
+        from app.services.acquisition_types import RawCandidate
+        from app.services.change_tracking import EvidenceResult, EvidenceWrite
+        from app.services.opportunity_ingest import (
+            profile_version_for_source,
+            record_opportunity_items,
+        )
+
+        class FakeCursor(CursorResult):  # type: ignore[type-arg]
+            def __init__(self, count: int) -> None:
+                self._rowcount = count
+
+            @property
+            def rowcount(self) -> int:
+                return self._rowcount
+
+        class FakeIngestSession:
+            def __init__(self) -> None:
+                self.inserts: list[dict[str, Any]] = []
+
+            async def get(self, _model: type[Any], _key: Any) -> Any:
+                return None
+
+            async def execute(self, stmt: Any) -> Any:
+                self.inserts.append(dict(stmt.compile().params))
+                return FakeCursor(1)
+
+        uid = uuid4()
+        policy_src = Source(
+            id=uuid4(),
+            user_id=uid,
+            name="Gov Policy RSS",
+            source_type=SourceType.RSS,
+            url="https://gov.example.cn/policy.xml",
+            normalized_url="https://gov.example.cn/policy.xml",
+            source_family=SourceFamily.POLICY,
+            config={},
+        )
+        policy_opt_out = Source(
+            id=uuid4(),
+            user_id=uid,
+            name="Legacy Policy",
+            source_type=SourceType.RSS,
+            url="https://gov.example.cn/legacy.xml",
+            normalized_url="https://gov.example.cn/legacy.xml",
+            source_family=SourceFamily.POLICY,
+            config={"policy_profile_enabled": False},
+        )
+        opp_src = Source(
+            id=uuid4(),
+            user_id=uid,
+            name="Freelance Board",
+            source_type=SourceType.URL,
+            url="https://jobs.example.com/list",
+            normalized_url="https://jobs.example.com/list",
+            source_family=SourceFamily.OPPORTUNITY,
+            config={},
+        )
+        generic_src = Source(
+            id=uuid4(),
+            user_id=uid,
+            name="Blog",
+            source_type=SourceType.URL,
+            url="https://blog.example.com",
+            normalized_url="https://blog.example.com",
+            source_family=SourceFamily.GENERIC_WEB,
+            config={},
+        )
+        assert profile_version_for_source(policy_src) == POLICY_PROFILE_VERSION
+        assert profile_version_for_source(policy_opt_out) == PROFILE_VERSION
+        assert profile_version_for_source(opp_src) == PROFILE_VERSION
+
+        candidate = RawCandidate(
+            external_id="gov-1",
+            canonical_url="https://gov.example.cn/notice/1",
+            raw_text=(
+                "采购人: 工信部\n预算金额: 300万元\n截止时间: 2026-12-31\n资格要求: 中小企业。"
+            ),
+            content_type="text/html",
+            title="中小企业数字化转型专项补贴公告",
+        )
+        evidence = EvidenceResult(
+            events=1,
+            writes=(
+                EvidenceWrite(
+                    candidate=candidate,
+                    artifact_id=uuid4(),
+                    snapshot_id=uuid4(),
+                    change_type="created",
+                ),
+            ),
+        )
+
+        pol_session = FakeIngestSession()
+        pol_count = await record_opportunity_items(
+            pol_session,  # type: ignore[arg-type]
+            source=policy_src,
+            evidence=evidence,
+            body=None,
+        )
+        assert pol_count == 1
+        assert pol_session.inserts[0]["profile_version"] == POLICY_PROFILE_VERSION
+        assert pol_session.inserts[0]["currency"] == "CNY"
+        assert pol_session.inserts[0]["budget_max"] == Decimal("3000000.00")
+
+        opp_session = FakeIngestSession()
+        opp_count = await record_opportunity_items(
+            opp_session,  # type: ignore[arg-type]
+            source=opp_src,
+            evidence=evidence,
+            body=None,
+        )
+        assert opp_count == 1
+        assert opp_session.inserts[0]["profile_version"] == PROFILE_VERSION
+
+        gen_session = FakeIngestSession()
+        assert (
+            await record_opportunity_items(
+                gen_session,  # type: ignore[arg-type]
+                source=generic_src,
+                evidence=evidence,
+                body=None,
+            )
+            == 0
+        )
+        assert gen_session.inserts == []
+
+    @pytest.mark.asyncio
+    async def test_openai_opportunity_provider_respects_response_format_and_strips_fences(
+        self,
+    ) -> None:
+        class OneChunk(httpx.AsyncByteStream):
+            def __init__(self, data: bytes) -> None:
+                self.data = data
+
+            async def __aiter__(self) -> Any:
+                yield self.data
+
+            async def aclose(self) -> None:
+                return None
+
+        valid = {
+            "fit": 88,
+            "expected_value": 85,
+            "completion_probability": 82,
+            "effort_efficiency": 80,
+            "time_to_delivery": 84,
+            "competition": 25,
+            "ambiguity": 18,
+            "risk": 15,
+            "reason": "Strong bilingual grant match.",
+        }
+        fenced_json = f"```json\n{json.dumps(valid)}\n```"
+        sent_bodies: list[dict[str, Any]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            sent_bodies.append(json.loads(req.content.decode("utf-8")))
+            envelope = {
+                "choices": [{"message": {"content": fenced_json}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 12, "total_tokens": 20},
+            }
+            return httpx.Response(200, stream=OneChunk(json.dumps(envelope).encode("utf-8")))
+
+        req = OpportunityEvaluationRequest(
+            title="EU AI Grant",
+            description="Funding call for SMEs",
+            platform="ec.europa.eu",
+            budget_min=Decimal("100000"),
+            budget_max=Decimal("500000"),
+            currency="EUR",
+            skills=("AI",),
+            deadline=NOW + timedelta(days=20),
+            published_at=NOW,
+            estimated_effort_hours=None,
+            delivery_type=None,
+            radar_name="EU Grants",
+            radar_goal="Track Horizon Europe research grants",
+            radar_keywords=("grant",),
+        )
+        for fmt in ("json_schema", "json_object", "text"):
+            settings = Settings().model_copy(
+                update={
+                    "ai_provider": "openai_compatible",
+                    "ai_base_url": "https://analysis.example.test/v1",
+                    "ai_api_key": SecretStr("top-secret-token"),
+                    "ai_response_format": fmt,
+                }
+            )
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                provider = OpenAICompatibleOpportunityProvider(settings, client)
+                resp = await provider.evaluate(req)
+                parsed = parse_evaluation(json.loads(resp.content))
+                assert parsed.dimensions.fit == 88
+
+        assert sent_bodies[0]["response_format"]["type"] == "json_schema"
+        assert sent_bodies[1]["response_format"] == {"type": "json_object"}
+        assert "fit (int 0-100)" in sent_bodies[1]["messages"][0]["content"]
+        assert "response_format" not in sent_bodies[2]
+        assert "fit (int 0-100)" in sent_bodies[2]["messages"][0]["content"]
+        for body in sent_bodies:
+            raw = json.dumps(body)
+            assert "top-secret-token" not in raw
+            assert "authorization" not in raw.casefold()

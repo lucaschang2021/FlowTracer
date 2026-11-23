@@ -723,3 +723,289 @@ describe('core endpoints and snake_case <-> camelCase contract mapping', () => {
     await expect(api.collectSource(UUID.source, UUID.idempotency)).rejects.toMatchObject({ kind: 'invalid_response' });
   });
 });
+
+describe('Wave 2 preset catalog & webhook settings endpoints', () => {
+  it('lists and filters bilingual presets and applies a preset with exact snake_case <-> camelCase mapping', async () => {
+    const storage = memoryStorage();
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const rawPreset = {
+      id: 'cn-central-provincial-policy',
+      name_zh: '中国中央与省级产业政策雷达',
+      name_en: 'China Central & Provincial Policy Radar',
+      description_zh: '监控国务院、工信部与重点省份补贴政策。',
+      description_en: 'Monitor Chinese central/provincial subsidies.',
+      region: 'cn',
+      language: 'zh',
+      radar_type: 'policy',
+      categories: ['industrial_policy', 'subsidy'],
+      keywords: ['产业补贴', '专精特新'],
+      sources: [
+        {
+          id: 'cn-gov-policy-library',
+          name_zh: '中国政府网中央最新政策库',
+          name_en: 'State Council Central Policy Library',
+          url: 'https://www.gov.cn/zhengce/zuixin/',
+          source_type: 'url',
+          source_family: 'policy',
+          region: 'cn',
+          language: 'zh',
+          poll_interval_minutes: 60,
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith('/auth/login')) return jsonResponse(rawAuth(), 200);
+      if (url === '/api/v1/presets?region=cn&language=zh' && method === 'GET') {
+        return jsonResponse({ items: [rawPreset], total: 1 }, 200);
+      }
+      if (url === '/api/v1/presets/cn-central-provincial-policy/apply' && method === 'POST') {
+        return jsonResponse(
+          {
+            preset_id: 'cn-central-provincial-policy',
+            radar_id: UUID.radar,
+            radar_name: '中国中央与省级产业政策雷达',
+            sources_created: 2,
+            sources_reused: 1,
+            sources_bound: 3,
+          },
+          201,
+        );
+      }
+      if (url === '/api/v1/presets/unknown-preset/apply' && method === 'POST') {
+        return jsonResponse(
+          { error: { code: 'preset_not_found', message: 'Preset not found', details: {}, request_id: 'req-404' } },
+          404,
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const api = createWebApi({ baseUrl: '/api/v1', fetchImpl: fetchMock, storage });
+    await api.login('analyst@example.com', 'super-secret-password');
+
+    const catalog = await api.presets({ region: 'cn', language: 'zh' });
+    expect(catalog.total).toBe(1);
+    expect(catalog.items[0]).toMatchObject({
+      id: 'cn-central-provincial-policy',
+      nameZh: '中国中央与省级产业政策雷达',
+      nameEn: 'China Central & Provincial Policy Radar',
+      radarType: 'policy',
+      region: 'cn',
+      language: 'zh',
+    });
+    expect(catalog.items[0]?.sources[0]).toEqual({
+      id: 'cn-gov-policy-library',
+      nameZh: '中国政府网中央最新政策库',
+      nameEn: 'State Council Central Policy Library',
+      url: 'https://www.gov.cn/zhengce/zuixin/',
+      sourceType: 'url',
+      sourceFamily: 'policy',
+      region: 'cn',
+      language: 'zh',
+      pollIntervalMinutes: 60,
+    });
+
+    const applied = await api.applyPreset('cn-central-provincial-policy', 'bilingual');
+    expect(applied).toEqual({
+      presetId: 'cn-central-provincial-policy',
+      radarId: UUID.radar,
+      radarName: '中国中央与省级产业政策雷达',
+      sourcesCreated: 2,
+      sourcesReused: 1,
+      sourcesBound: 3,
+    });
+    expect(calls.find(c => c.url.endsWith('/apply'))?.body).toEqual({ language: 'bilingual' });
+
+    await expect(api.applyPreset('unknown-preset', 'zh')).rejects.toMatchObject({
+      kind: 'api',
+      status: 404,
+      code: 'preset_not_found',
+      requestId: 'req-404',
+    });
+
+    const beforeBadId = calls.length;
+    await expect(api.applyPreset('../escape', 'bilingual')).rejects.toMatchObject({ kind: 'invalid_input' });
+    await expect(api.applyPreset('bad?x=1', 'bilingual')).rejects.toMatchObject({ kind: 'invalid_input' });
+    expect(calls.length).toBe(beforeBadId);
+  });
+
+  it('manages masked webhook config, URL validation, test alert, and delete cleanly', async () => {
+    const storage = memoryStorage();
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    let configured = false;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith('/auth/login')) return jsonResponse(rawAuth(), 200);
+      if (url === '/api/v1/webhooks/config' && method === 'GET') {
+        return jsonResponse(
+          configured
+            ? {
+                configured: true,
+                provider: 'feishu',
+                masked_target: 'https://open.feishu.cn/...abcd',
+                language: 'bilingual',
+                enabled: true,
+                min_score: 80,
+                daily_digest_enabled: true,
+                last_sent_at: '2026-11-23T08:00:00Z',
+                last_error_code: null,
+              }
+            : {
+                configured: false,
+                provider: null,
+                masked_target: null,
+                language: 'bilingual',
+                enabled: true,
+                min_score: 75,
+                daily_digest_enabled: true,
+                last_sent_at: null,
+                last_error_code: null,
+              },
+          200,
+        );
+      }
+      if (url === '/api/v1/webhooks/config' && method === 'PUT') {
+        configured = true;
+        return jsonResponse(
+          {
+            configured: true,
+            provider: body.provider,
+            masked_target: 'https://open.feishu.cn/...abcd',
+            language: body.language,
+            enabled: body.enabled,
+            min_score: body.min_score,
+            daily_digest_enabled: body.daily_digest_enabled,
+            last_sent_at: null,
+            last_error_code: null,
+          },
+          200,
+        );
+      }
+      if (url === '/api/v1/webhooks/test' && method === 'POST') {
+        return jsonResponse({ delivered: true, provider: 'feishu', status_code: 200, error_code: null }, 200);
+      }
+      if (url === '/api/v1/webhooks/config' && method === 'DELETE') {
+        configured = false;
+        return jsonResponse(null, 204);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const api = createWebApi({ baseUrl: '/api/v1', fetchImpl: fetchMock, storage });
+    await api.login('analyst@example.com', 'super-secret-password');
+
+    const initial = await api.webhookConfig();
+    expect(initial).toMatchObject({ configured: false, provider: null, maskedTarget: null, minScore: 75 });
+
+    const saved = await api.saveWebhookConfig({
+      provider: 'feishu',
+      webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/secret-abcd',
+      language: 'bilingual',
+      enabled: true,
+      minScore: 80,
+      dailyDigestEnabled: true,
+    });
+    expect(saved).toMatchObject({
+      configured: true,
+      provider: 'feishu',
+      maskedTarget: 'https://open.feishu.cn/...abcd',
+      minScore: 80,
+      dailyDigestEnabled: true,
+    });
+    expect(calls.find(c => c.method === 'PUT')?.body).toEqual({
+      provider: 'feishu',
+      webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/secret-abcd',
+      language: 'bilingual',
+      enabled: true,
+      min_score: 80,
+      daily_digest_enabled: true,
+    });
+
+    // Updating settings without passing webhookUrl omits webhook_url cleanly.
+    await api.saveWebhookConfig({
+      provider: 'feishu',
+      language: 'zh',
+      enabled: false,
+      minScore: 85,
+      dailyDigestEnabled: false,
+    });
+    const secondPut = calls.filter(c => c.method === 'PUT')[1]?.body as Record<string, unknown>;
+    expect(secondPut).toEqual({
+      provider: 'feishu',
+      language: 'zh',
+      enabled: false,
+      min_score: 85,
+      daily_digest_enabled: false,
+    });
+    expect('webhook_url' in secondPut).toBe(false);
+
+    const tested = await api.testWebhook();
+    expect(tested).toEqual({ delivered: true, provider: 'feishu', statusCode: 200, errorCode: null });
+
+    await api.deleteWebhookConfig();
+    expect((await api.webhookConfig()).configured).toBe(false);
+
+    const beforeInvalid = calls.length;
+    await expect(
+      api.saveWebhookConfig({
+        provider: 'feishu',
+        webhookUrl: 'http://insecure.example.com/hook',
+        language: 'bilingual',
+        enabled: true,
+        minScore: 75,
+        dailyDigestEnabled: true,
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_input' });
+    await expect(
+      api.saveWebhookConfig({
+        provider: 'feishu',
+        webhookUrl: 'https://user:pass@open.feishu.cn/hook',
+        language: 'bilingual',
+        enabled: true,
+        minScore: 75,
+        dailyDigestEnabled: true,
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_input' });
+    await expect(
+      api.saveWebhookConfig({
+        provider: 'feishu',
+        language: 'bilingual',
+        enabled: true,
+        minScore: 105,
+        dailyDigestEnabled: true,
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_input' });
+    expect(calls.length).toBe(beforeInvalid);
+  });
+
+  it('returns graceful web_only_feature error in Tauri mode without invoking nonexistent Rust commands', async () => {
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, location: { origin: 'http://tauri.localhost' } });
+
+    await expect(desktopApi.presets()).rejects.toMatchObject({ kind: 'web_only_feature', code: 'web_only_feature' });
+    await expect(desktopApi.applyPreset('cn-central-provincial-policy')).rejects.toMatchObject({
+      kind: 'web_only_feature',
+    });
+    await expect(desktopApi.webhookConfig()).rejects.toMatchObject({ kind: 'web_only_feature' });
+    await expect(
+      desktopApi.saveWebhookConfig({
+        provider: 'feishu',
+        language: 'bilingual',
+        enabled: true,
+        minScore: 75,
+        dailyDigestEnabled: true,
+      }),
+    ).rejects.toMatchObject({ kind: 'web_only_feature' });
+    await expect(desktopApi.deleteWebhookConfig()).rejects.toMatchObject({ kind: 'web_only_feature' });
+    await expect(desktopApi.testWebhook()).rejects.toMatchObject({ kind: 'web_only_feature' });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+});

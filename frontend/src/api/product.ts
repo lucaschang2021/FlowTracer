@@ -1,4 +1,4 @@
-import type { Recommendation } from './desktop';
+import type { RadarType, Recommendation, SourceFamily } from './desktop';
 
 export type AccountRequest = <T>(operation: () => Promise<T>) => Promise<T>;
 export type Bookmark = { id:string;documentId:string;note:string|null;title:string;canonicalUrl:string;analysisId:string|null;radarId:string|null;summary:string|null;category:string|null;radarScore:number|null;recommendation:Recommendation|null;createdAt:string;updatedAt:string };
@@ -19,3 +19,67 @@ export type NotificationItem={id:string;kind:NotificationKind;analysisId:string|
 export type NotificationPage={items:NotificationItem[];page:number;pageSize:number;total:number};
 export type NotificationQuery={page:number;pageSize:number;status?:NotificationStatus|null;priority?:NotificationPriority|null};
 export type NotificationReadAll={updatedCount:number;readAt:string};
+
+export type PresetRegion = 'global' | 'us' | 'eu' | 'un' | 'cn';
+export type PresetLanguage = 'zh' | 'en' | 'bilingual';
+export type PresetQuery = { region?: PresetRegion | null; language?: PresetLanguage | null };
+export type PresetSourceItem = {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  url: string;
+  sourceType: 'rss' | 'url';
+  sourceFamily: SourceFamily;
+  region: PresetRegion;
+  language: PresetLanguage;
+  pollIntervalMinutes: number;
+};
+export type PresetCatalogItem = {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  descriptionZh: string;
+  descriptionEn: string;
+  region: PresetRegion;
+  language: PresetLanguage;
+  radarType: RadarType;
+  categories: string[];
+  keywords: string[];
+  sources: PresetSourceItem[];
+};
+export type PresetCatalog = { items: PresetCatalogItem[]; total: number };
+export type PresetApplyResult = {
+  presetId: string;
+  radarId: string;
+  radarName: string;
+  sourcesCreated: number;
+  sourcesReused: number;
+  sourcesBound: number;
+};
+
+export type WebhookProvider = 'feishu' | 'dingtalk' | 'wecom' | 'slack' | 'discord' | 'generic';
+export type WebhookConfig = {
+  configured: boolean;
+  provider: WebhookProvider | null;
+  maskedTarget: string | null;
+  language: PresetLanguage;
+  enabled: boolean;
+  minScore: number;
+  dailyDigestEnabled: boolean;
+  lastSentAt: string | null;
+  lastErrorCode: string | null;
+};
+export type WebhookConfigInput = {
+  provider: WebhookProvider;
+  webhookUrl?: string | null;
+  language: PresetLanguage;
+  enabled: boolean;
+  minScore: number;
+  dailyDigestEnabled: boolean;
+};
+export type WebhookTestResult = {
+  delivered: boolean;
+  provider: WebhookProvider;
+  statusCode: number | null;
+  errorCode: string | null;
+};

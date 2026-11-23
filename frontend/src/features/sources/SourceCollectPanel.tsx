@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { errorMessage } from '../../api/desktop';
+import { errorMessage, isDesktopBridge } from '../../api/desktop';
 import type { CollectionQueued, CollectionRun, SourceCreateInput, SourceFamily, SourcePage, SourceRecord } from '../../api/desktop';
 import { usePreferences } from '../../app/Preferences';
 import '../memory/product.css';
@@ -42,6 +42,7 @@ export function SourceCollectPanel({
   onRun,
 }: Props) {
   const { t } = usePreferences();
+  const showSourceFamily = !isDesktopBridge();
   const [all, setAll] = useState<SourceRecord[]>([]);
   const [bound, setBound] = useState<SourceRecord[]>([]);
   const [allPage, setAllPage] = useState(1);
@@ -224,7 +225,7 @@ export function SourceCollectPanel({
           sourceType: kind,
           url: url.trim(),
           pollIntervalMinutes: minutes,
-          sourceFamily: family,
+          ...(showSourceFamily ? { sourceFamily: family } : {}),
         }));
       if (!created && mounted.current) setCreated(source);
       await onBind(radarId, source.id);
@@ -552,16 +553,18 @@ export function SourceCollectPanel({
                       <option value="url">URL</option>
                     </select>
                   </label>
-                  <label>
-                    {t('来源分类', 'Source family')}
-                    <select value={family} onChange={e => setFamily(e.target.value as SourceFamily)}>
-                      {SOURCE_FAMILY_OPTIONS.map(opt => (
-                        <option key={opt.value} value={opt.value}>
-                          {t(opt.zh, opt.en)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {showSourceFamily && (
+                    <label>
+                      {t('来源分类', 'Source family')}
+                      <select value={family} onChange={e => setFamily(e.target.value as SourceFamily)}>
+                        {SOURCE_FAMILY_OPTIONS.map(opt => (
+                          <option key={opt.value} value={opt.value}>
+                            {t(opt.zh, opt.en)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                   <label>
                     {t('来源 URL（不得包含用户名或密码）', 'Source URL (no username or password)')}
                     <input type="url" value={url} onChange={e => setUrl(e.target.value)} maxLength={2048} required />

@@ -160,6 +160,9 @@ class Settings(BaseSettings):
     )
     embedding_chunk_size: int = Field(1200, alias="EMBEDDING_CHUNK_SIZE", ge=256, le=4000)
     embedding_chunk_overlap: int = Field(200, alias="EMBEDDING_CHUNK_OVERLAP", ge=0)
+    free_beta_max_radars: int = Field(0, alias="FREE_BETA_MAX_RADARS", ge=0, le=10_000)
+    free_beta_max_sources: int = Field(0, alias="FREE_BETA_MAX_SOURCES", ge=0, le=50_000)
+    free_beta_daily_analyses: int = Field(0, alias="FREE_BETA_DAILY_ANALYSES", ge=0, le=1_000_000)
     dependency_timeout_seconds: float = 2.0
 
     @field_validator("cors_allow_origins", mode="before")

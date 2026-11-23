@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { ActionPayload, Bookmark, BookmarkCreateInput, BookmarkPage, MemorySearchInput, MemorySearchResult, NotificationItem, NotificationPage, NotificationQuery, NotificationReadAll, Opportunity, OpportunityPage, OpportunityQuery } from './product';
+import type { ActionPayload, Bookmark, BookmarkCreateInput, BookmarkPage, MemorySearchInput, MemorySearchResult, NotificationItem, NotificationPage, NotificationQuery, NotificationReadAll, Opportunity, OpportunityPage, OpportunityQuery, PresetApplyResult, PresetCatalog, PresetLanguage, PresetQuery, WebhookConfig, WebhookConfigInput, WebhookTestResult } from './product';
 import { hasStoredWebSession, webApi } from './web';
 
 export { hasStoredWebSession };
@@ -68,6 +68,18 @@ async function call<T>(command: string, webCall: () => Promise<T>, args?: Record
   catch (error) { throw normalizeError(error); }
 }
 
+async function callWebOnly<T>(webCall: () => Promise<T>): Promise<T> {
+  if (isDesktopBridge()) {
+    throw {
+      kind: 'web_only_feature',
+      code: 'web_only_feature',
+      message: 'This SaaS feature is available in Web mode only.',
+    } satisfies BridgeError;
+  }
+  try { return await webCall(); }
+  catch (error) { throw normalizeError(error); }
+}
+
 export const desktopApi = {
   status: () => call<BridgeStatus>('bridge_status', () => webApi.status()),
   ready: () => call<{ ready: boolean }>('health_ready', () => webApi.ready()),
@@ -107,6 +119,12 @@ export const desktopApi = {
   notifications: (input:NotificationQuery) => call<NotificationPage>('notifications_list', () => webApi.notifications(input), { input }),
   readNotification: (notificationId:string) => call<NotificationItem>('notifications_read', () => webApi.readNotification(notificationId), { notificationId }),
   readAllNotifications: () => call<NotificationReadAll>('notifications_read_all', () => webApi.readAllNotifications()),
+  presets: (query?: PresetQuery) => callWebOnly<PresetCatalog>(() => webApi.presets(query)),
+  applyPreset: (presetId: string, language: PresetLanguage = 'bilingual') => callWebOnly<PresetApplyResult>(() => webApi.applyPreset(presetId, language)),
+  webhookConfig: () => callWebOnly<WebhookConfig>(() => webApi.webhookConfig()),
+  saveWebhookConfig: (input: WebhookConfigInput) => callWebOnly<WebhookConfig>(() => webApi.saveWebhookConfig(input)),
+  deleteWebhookConfig: () => callWebOnly<void>(() => webApi.deleteWebhookConfig()),
+  testWebhook: () => callWebOnly<WebhookTestResult>(() => webApi.testWebhook()),
 };
 
 export const errorMessage = (error: unknown) => normalizeError(error);

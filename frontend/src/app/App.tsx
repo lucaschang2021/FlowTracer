@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { desktopApi, errorMessage, isDesktopBridge } from '../api/desktop';
+import { desktopApi, errorMessage, hasStoredWebSession, isDesktopBridge } from '../api/desktop';
 import type { BridgeError, CollectionRun, CollectionQueued, IntelligenceDetail, IntelligencePage, IntelligenceQuery, RadarCreateInput, RadarRecord, RadarUpdateInput, SourceCreateInput, SourcePage, SourceRecord, User } from '../api/desktop';
 import { mapRadarPage, toUniverseRadar } from '../api/models';
 import { RadarCreatePanel } from '../features/radars/RadarCreatePanel';
@@ -42,13 +42,29 @@ function FlowApp() {
   useEffect(() => {
     if (stage !== 'login') return;
     const epoch = ++requestEpoch.current;
-    if (!isDesktopBridge()) { setBridge({ available: false, ready: null, busy: false }); return; }
     void desktopApi.status().then(async status => {
       if (epoch !== requestEpoch.current) return;
       setBridge({ available: status.available, origin: status.origin, ready: null, busy: false, error: status.error });
       if (!status.available) return;
-      try { const readiness = await desktopApi.ready(); if (epoch === requestEpoch.current) setBridge(current => ({ ...current, ready: readiness.ready })); }
-      catch (error) { if (epoch === requestEpoch.current) setBridge(current => ({ ...current, ready: false, error: errorMessage(error) })); }
+      try {
+        const readiness = await desktopApi.ready();
+        if (epoch !== requestEpoch.current) return;
+        setBridge(current => ({ ...current, ready: readiness.ready }));
+        if (!isDesktopBridge() && readiness.ready && hasStoredWebSession()) {
+          setBridge(current => ({ ...current, busy: true, error: undefined }));
+          try {
+            await desktopApi.refresh();
+            const [account, page] = await Promise.all([desktopApi.me(), desktopApi.radars()]);
+            const liveRadars = mapRadarPage(page);
+            if (epoch !== requestEpoch.current) return;
+            setMode('live'); setUser(account); setRadars(liveRadars); setBridge(current => ({ ...current, busy: false, error: undefined })); setStage('workspace', 'ink');
+          } catch {
+            if (epoch === requestEpoch.current) setBridge(current => ({ ...current, busy: false }));
+          }
+        }
+      } catch (error) {
+        if (epoch === requestEpoch.current) setBridge(current => ({ ...current, ready: false, error: errorMessage(error) }));
+      }
     }).catch(error => { if (epoch === requestEpoch.current) setBridge({ available: false, ready: null, busy: false, error: errorMessage(error) }); });
     return () => { requestEpoch.current += 1; };
   }, [stage]);
@@ -72,8 +88,8 @@ function FlowApp() {
   const leaveWorkspace = () => {
     requestEpoch.current += 1;
     const wasLive = mode === 'live';
-    setUser(null); setRadars([]); setMode('live'); setStage('login');
     if (wasLive) void desktopApi.logout().catch(error => setBridge(current => ({ ...current, error: errorMessage(error) })));
+    setUser(null); setRadars([]); setMode('live'); setStage('login');
   };
   const refreshSession = async () => {
     const epoch = ++requestEpoch.current;
@@ -200,9 +216,9 @@ function Workspace({ mode, radars, setRadars, user, bridge, accountRequest, onBo
         {page === 'Settings' ? <div className="settings-list">
           <div className="setting-row"><span><strong>{t('显示语言', 'Display language')}</strong><small>{t('立即生效并保存在本机；不改变 Radar 名称。', 'Saved on this device. Radar names remain unchanged.')}</small></span><LanguageSelect/></div>
           <label className="setting-row"><span><strong>{t('减少动态效果', 'Reduce motion')}</strong><small>{t('同时尊重系统的“减少动态效果”设置。', 'System reduced-motion preferences are also respected.')}</small></span><input type="checkbox" checked={quiet} onChange={e => setQuiet(e.target.checked)}/></label>
-          {demo ? <div className="setting-row"><span><strong>{t('画布状态预览', 'Canvas previews')}</strong><small>{t('布局保存在隔离的本机演示空间，可随时重置。', 'Layout is saved in an isolated local demo space and can be reset.')}</small></span><div className="button-row"><button className="text-button" onClick={() => { setRadars([]); setPage('Canvas'); }}>{t('查看空画布', 'Empty canvas')}</button><button className="text-button" onClick={reset}>{t('恢复演示布局', 'Restore demo')}</button></div></div> : <div className="setting-row"><span><strong>{user?.displayName || user?.email}</strong><small>{t('令牌仅保存在原生内存；应用重开后需重新登录。', 'Tokens stay in native memory; app restart requires sign-in.')}</small></span><div className="button-row"><button className="text-button" disabled={bridge.busy} onClick={() => void onRefresh()}>{t('刷新会话', 'Refresh session')}</button><button className="text-button" onClick={onLeave}>{t('退出登录', 'Sign out')}</button></div></div>}
-          <div className="setting-row"><span><strong>{t('启动与登录', 'Startup & sign-in')}</strong><small>{demo ? t('当前是持续标识的隔离演示。', 'This is a persistently labeled isolated demo.') : t('当前连接真实本机 API。', 'Connected to the real local API.')}</small></span><div className="button-row"><button className="text-button" onClick={onReplay}>{t('重播启动动画', 'Replay intro')}</button><button className="text-button" onClick={onLeave}>{demo ? t('返回演示登录', 'Return to demo sign-in') : t('退出登录', 'Sign out')}</button></div></div>
-          <div><h2>{demo ? t('演示环境', 'Demo environment') : t('连接状态', 'Connection status')}</h2><p>{demo ? t('本地示例数据。未连接账户、后端或采集服务。', 'Local fixtures only. No account, backend or collection service is connected.') : t('已连接本机 FlowTracer 服务，可使用 Radar、Source、采集、Signals、Memory、Opportunity 与应用内通知。', 'Connected to the local FlowTracer service. Radars, Sources, collection, Signals, Memory, Opportunities and in-app notifications are available.')}</p><span className="status-label">{demo ? t('仅限沙盒演示', 'SANDBOX ONLY') : bridge.ready ? t('本机 API 已就绪', 'LOCAL API READY') : t('本机 API 状态未知', 'LOCAL API STATUS UNKNOWN')}</span>{bridge.error && <p className="auth-error" role="alert">{bridge.error.message}</p>}</div>
+          {demo ? <div className="setting-row"><span><strong>{t('画布状态预览', 'Canvas previews')}</strong><small>{t('布局保存在隔离的本机演示空间，可随时重置。', 'Layout is saved in an isolated local demo space and can be reset.')}</small></span><div className="button-row"><button className="text-button" onClick={() => { setRadars([]); setPage('Canvas'); }}>{t('查看空画布', 'Empty canvas')}</button><button className="text-button" onClick={reset}>{t('恢复演示布局', 'Restore demo')}</button></div></div> : <div className="setting-row"><span><strong>{user?.displayName || user?.email}</strong><small>{isDesktopBridge() ? t('令牌仅保存在原生内存；应用重开后需重新登录。', 'Tokens stay in native memory; app restart requires sign-in.') : t('访问令牌保存在内存，刷新令牌仅存当前标签页会话，退出或关闭标签页即清除。', 'Access token stays in memory; refresh token stays in this tab session and clears on sign-out or close.')}</small></span><div className="button-row"><button className="text-button" disabled={bridge.busy} onClick={() => void onRefresh()}>{t('刷新会话', 'Refresh session')}</button><button className="text-button" onClick={onLeave}>{t('退出登录', 'Sign out')}</button></div></div>}
+          <div className="setting-row"><span><strong>{t('启动与登录', 'Startup & sign-in')}</strong><small>{demo ? t('当前是持续标识的隔离演示。', 'This is a persistently labeled isolated demo.') : isDesktopBridge() ? t('当前连接真实本机 API。', 'Connected to the real local API.') : t('当前连接 FlowTracer Web API。', 'Connected to the FlowTracer Web API.')}</small></span><div className="button-row"><button className="text-button" onClick={onReplay}>{t('重播启动动画', 'Replay intro')}</button><button className="text-button" onClick={onLeave}>{demo ? t('返回演示登录', 'Return to demo sign-in') : t('退出登录', 'Sign out')}</button></div></div>
+          <div><h2>{demo ? t('演示环境', 'Demo environment') : t('连接状态', 'Connection status')}</h2><p>{demo ? t('本地示例数据。未连接账户、后端或采集服务。', 'Local fixtures only. No account, backend or collection service is connected.') : isDesktopBridge() ? t('已连接本机 FlowTracer 服务，可使用 Radar、Source、采集、Signals、Memory、Opportunity 与应用内通知。', 'Connected to the local FlowTracer service. Radars, Sources, collection, Signals, Memory, Opportunities and in-app notifications are available.') : t('已连接 FlowTracer Web API 服务，可使用 Radar、Source、采集、Signals、Memory、Opportunity 与应用内通知。', 'Connected to the FlowTracer Web API service. Radars, Sources, collection, Signals, Memory, Opportunities and in-app notifications are available.')}</p><span className="status-label">{demo ? t('仅限沙盒演示', 'SANDBOX ONLY') : bridge.ready ? (isDesktopBridge() ? t('本机 API 已就绪', 'LOCAL API READY') : t('Web API 已就绪', 'WEB API READY')) : (isDesktopBridge() ? t('本机 API 状态未知', 'LOCAL API STATUS UNKNOWN') : t('Web API 状态未知', 'WEB API STATUS UNKNOWN'))}</span>{bridge.error && <p className="auth-error" role="alert">{bridge.error.message}</p>}</div>
           {!demo&&<NotificationsPanel key={`notifications-${spatialOwner}`} owner={spatialOwner} request={accountRequest}/>}
         </div> : <><div className="placeholder-symbol" aria-hidden="true"><Icon name="radar"/></div><p className="page-summary">{t('这片星域，尚未接入。', 'This constellation is not connected yet.')}</p><p className="muted">{demo ? t('当前为离线交互演示。此页面没有接入真实数据，也不会发起采集或写入请求。', 'This is an offline interaction demo. This page does not load live data, collect information or send writes.') : t('本轮只接入认证、用户、ready 与 Radar 读取；此页面仍为诚实占位。', 'This increment connects auth, user, readiness and Radar reads only. This page remains an explicit placeholder.')}</p><button className="text-button" onClick={() => setPage('Canvas')}>{t('返回星图', 'Return to star map')} <Icon name="arrow"/></button></>}
       </section>}

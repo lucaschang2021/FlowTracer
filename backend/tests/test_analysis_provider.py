@@ -315,3 +315,128 @@ def test_openai_configuration_is_fail_fast_and_safe(
     monkeypatch.setenv("AI_API_KEY", "not-printed")
     with pytest.raises(ValueError):
         Settings()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_format", "expected_wire_format"),
+    [
+        ("json_schema", "json_schema"),
+        ("json_object", "json_object"),
+        ("text", None),
+    ],
+)
+async def test_openai_compatible_respects_ai_response_format(
+    monkeypatch: pytest.MonkeyPatch,
+    response_format: str,
+    expected_wire_format: str | None,
+) -> None:
+    seen_body: dict[str, object] = {}
+
+    async def handler(incoming: httpx.Request) -> httpx.Response:
+        seen_body.update(json.loads(incoming.content))
+        return raw_response(
+            {
+                "choices": [{"message": {"content": '{"summary":"ok"}'}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            }
+        )
+
+    monkeypatch.setenv("AI_RESPONSE_FORMAT", response_format)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(remote_settings(monkeypatch), client)
+    response = await provider.analyze(request())
+    await client.aclose()
+
+    assert response.content == '{"summary":"ok"}'
+    if expected_wire_format is None:
+        assert "response_format" not in seen_body
+    elif expected_wire_format == "json_object":
+        assert seen_body["response_format"] == {"type": "json_object"}
+    else:
+        wire_format = seen_body["response_format"]
+        assert isinstance(wire_format, dict)
+        assert wire_format["type"] == "json_schema"
+        assert wire_format["json_schema"]["strict"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_content", "expected_content"),
+    [
+        ('{"summary":"plain"}', '{"summary":"plain"}'),
+        ('```json\n{"summary":"fenced"}\n```', '{"summary":"fenced"}'),
+        ('```JSON\r\n{"summary":"upper"}\r\n```', '{"summary":"upper"}'),
+        ('  ``` json \n{\n  "summary": "spaced"\n}\n```  ', '{\n  "summary": "spaced"\n}'),
+        ('```\n{"summary":"bare"}\n```', '{"summary":"bare"}'),
+        ('```json\n{"summary":"inline"}```', '{"summary":"inline"}'),
+        (
+            '```json\n{"summary":"mentions ```code``` inline"}\n```',
+            '{"summary":"mentions ```code``` inline"}',
+        ),
+        ('```python\n{"summary":"wrong-lang"}\n```', '```python\n{"summary":"wrong-lang"}\n```'),
+        ("```\n```", "```\n```"),
+        ("```", "```"),
+    ],
+)
+async def test_openai_compatible_strips_optional_markdown_json_fences(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_content: str,
+    expected_content: str,
+) -> None:
+    async def handler(_incoming: httpx.Request) -> httpx.Response:
+        return raw_response(
+            {
+                "choices": [{"message": {"content": raw_content}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+            }
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(remote_settings(monkeypatch), client)
+    result = await provider.analyze(request())
+    await client.aclose()
+    assert result.content == expected_content
+    assert result.usage.total_tokens == 10
+
+
+@pytest.mark.asyncio
+async def test_openai_fenced_response_validates_against_intelligence_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.domains.intelligence_policy import validate_output
+
+    fenced_payload = (
+        "```json\n"
+        + json.dumps(
+            {
+                "summary": "Clean policy summary",
+                "category": "technology",
+                "relevance": 88,
+                "importance": 82,
+                "novelty": 75,
+                "impact": 80,
+                "reason": "Direct match for radar goal.",
+            }
+        )
+        + "\n```"
+    )
+
+    async def handler(_incoming: httpx.Request) -> httpx.Response:
+        return raw_response(
+            {
+                "choices": [{"message": {"content": fenced_payload}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 24, "total_tokens": 36},
+            }
+        )
+
+    monkeypatch.setenv("AI_RESPONSE_FORMAT", "text")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(remote_settings(monkeypatch), client)
+    response = await provider.analyze(request())
+    await client.aclose()
+
+    validated = validate_output(response.content, ("technology",))
+    assert validated.summary == "Clean policy summary"
+    assert validated.category == "technology"
+    assert validated.relevance == 88

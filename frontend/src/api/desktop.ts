@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ActionPayload, Bookmark, BookmarkCreateInput, BookmarkPage, MemorySearchInput, MemorySearchResult, NotificationItem, NotificationPage, NotificationQuery, NotificationReadAll, Opportunity, OpportunityPage, OpportunityQuery } from './product';
+import { hasStoredWebSession, webApi } from './web';
+
+export { hasStoredWebSession };
 
 export type BridgeError = {
   kind: string;
@@ -29,9 +32,10 @@ export type RadarPage = { items: RadarRecord[]; page: number; pageSize: number; 
 export type RadarCreateInput = { name: string; goal: string; radarType: RadarType; description?: string };
 export type RadarUpdateInput = { name: string; goal: string; radarType: RadarType; description: string | null; notificationThreshold: number };
 export type SourceType = 'rss' | 'url' | 'api';
-export type SourceRecord = { id: string; name: string; sourceType: SourceType; url: string; normalizedUrl: string; pollIntervalMinutes: number; status: ResourceStatus };
+export type SourceFamily = 'policy' | 'academic' | 'finance' | 'corporate' | 'technology' | 'community' | 'event' | 'opportunity' | 'generic_web';
+export type SourceRecord = { id: string; name: string; sourceType: SourceType; url: string; normalizedUrl: string; pollIntervalMinutes: number; status: ResourceStatus; sourceFamily?: SourceFamily };
 export type SourcePage = { items: SourceRecord[]; page: number; pageSize: number; total: number };
-export type SourceCreateInput = { name: string; sourceType: 'rss' | 'url'; url: string; pollIntervalMinutes: number };
+export type SourceCreateInput = { name: string; sourceType: 'rss' | 'url'; url: string; pollIntervalMinutes: number; sourceFamily?: SourceFamily };
 export type CollectionRunStatus = 'queued' | 'running' | 'succeeded' | 'partial' | 'failed';
 export type CollectionQueued = { runId: string; status: CollectionRunStatus };
 export type CollectionRun = { id: string; sourceId: string; status: CollectionRunStatus; fetchedCount: number; createdCount: number; duplicateCount: number; failedCount: number; errorCode?: string | null; errorMessage?: string | null };
@@ -43,6 +47,7 @@ export type IntelligencePage = { items:IntelligenceItem[];page:number;pageSize:n
 export type IntelligenceDetail = IntelligenceItem & { content:string;author?:string|null;language?:string|null;wordCount:number };
 
 export const isDesktopBridge = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const isWebMode = () => !isDesktopBridge();
 
 function normalizeError(value: unknown): BridgeError {
   if (value && typeof value === 'object') {
@@ -54,47 +59,54 @@ function normalizeError(value: unknown): BridgeError {
   return { kind: 'bridge_failure', message: 'The desktop bridge request failed.' };
 }
 
-async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isDesktopBridge()) throw { kind: 'bridge_unavailable', message: 'Desktop bridge is unavailable in browser preview.' } satisfies BridgeError;
+async function call<T>(command: string, webCall: () => Promise<T>, args?: Record<string, unknown>): Promise<T> {
+  if (!isDesktopBridge()) {
+    try { return await webCall(); }
+    catch (error) { throw normalizeError(error); }
+  }
   try { return await invoke<T>(command, args); }
   catch (error) { throw normalizeError(error); }
 }
 
 export const desktopApi = {
-  status: () => call<BridgeStatus>('bridge_status'),
-  ready: () => call<{ ready: boolean }>('health_ready'),
-  login: (email: string, password: string) => call<Session>('auth_login', { input: { email, password } }),
-  register: (email: string, password: string, displayName: string) => call<Session>('auth_register', { input: { email, password, displayName } }),
-  refresh: () => call<Session>('auth_refresh'),
-  logout: () => call<void>('auth_logout'),
-  me: () => call<User>('users_me'),
-  radars: () => call<RadarPage>('radars_list'),
-  createRadar: (input: RadarCreateInput) => call<RadarRecord>('radars_create', { input }),
-  radar: (radarId: string) => call<RadarRecord>('radars_get', { radarId }),
-  updateRadar: (radarId: string, input: RadarUpdateInput) => call<RadarRecord>('radars_update', { radarId, input }),
-  pauseRadar: (radarId: string) => call<RadarRecord>('radars_pause', { radarId }),
-  resumeRadar: (radarId: string) => call<RadarRecord>('radars_resume', { radarId }),
-  deleteRadar: (radarId: string) => call<void>('radars_delete', { radarId }),
-  sources: (page = 1, pageSize = 20) => call<SourcePage>('sources_list', { page, pageSize }),
-  radarSources: (radarId: string, page = 1, pageSize = 20) => call<SourcePage>('radar_sources_list', { radarId, page, pageSize }),
-  createSource: (input: SourceCreateInput) => call<SourceRecord>('sources_create', { input }),
-  bindSource: (radarId: string, sourceId: string) => call<void>('radar_sources_bind', { radarId, sourceId }),
-  unbindSource: (radarId: string, sourceId: string) => call<void>('radar_sources_unbind', { radarId, sourceId }),
-  collectSource: (sourceId: string, idempotencyKey: string) => call<CollectionQueued>('sources_collect', { sourceId, idempotencyKey }),
-  collectionRun: (runId: string, sourceId: string) => call<CollectionRun>('collection_runs_get', { runId, sourceId }),
-  intelligence: (input:IntelligenceQuery) => call<IntelligencePage>('intelligence_list', { input }),
-  intelligenceDetail: (analysisId:string, radarId:string) => call<IntelligenceDetail>('intelligence_get', { analysisId, radarId }),
-  bookmarks: (page=1,pageSize=20) => call<BookmarkPage>('bookmarks_list',{page,pageSize}),
-  createBookmark: (input:BookmarkCreateInput) => call<Bookmark>('bookmarks_create',{input}),
-  updateBookmark: (bookmarkId:string,note:string|null) => call<Bookmark>('bookmarks_update',{bookmarkId,input:{note}}),
-  deleteBookmark: (bookmarkId:string) => call<void>('bookmarks_delete',{bookmarkId}),
-  searchMemory: (input:MemorySearchInput) => call<MemorySearchResult>('memory_search',{input}),
-  opportunities: (input:OpportunityQuery) => call<OpportunityPage>('opportunities_list',{input}),
-  opportunity: (opportunityId:string) => call<Opportunity>('opportunities_get',{opportunityId}),
-  actionPayload: (opportunityId:string) => call<ActionPayload>('opportunities_action_payload',{opportunityId}),
-  notifications: (input:NotificationQuery) => call<NotificationPage>('notifications_list',{input}),
-  readNotification: (notificationId:string) => call<NotificationItem>('notifications_read',{notificationId}),
-  readAllNotifications: () => call<NotificationReadAll>('notifications_read_all'),
+  status: () => call<BridgeStatus>('bridge_status', () => webApi.status()),
+  ready: () => call<{ ready: boolean }>('health_ready', () => webApi.ready()),
+  login: (email: string, password: string) => call<Session>('auth_login', () => webApi.login(email, password), { input: { email, password } }),
+  register: (email: string, password: string, displayName: string) => call<Session>('auth_register', () => webApi.register(email, password, displayName), { input: { email, password, displayName } }),
+  refresh: () => call<Session>('auth_refresh', () => webApi.refresh()),
+  logout: () => call<void>('auth_logout', () => webApi.logout()),
+  me: () => call<User>('users_me', () => webApi.me()),
+  radars: () => call<RadarPage>('radars_list', () => webApi.radars()),
+  createRadar: (input: RadarCreateInput) => call<RadarRecord>('radars_create', () => webApi.createRadar(input), { input }),
+  radar: (radarId: string) => call<RadarRecord>('radars_get', () => webApi.radar(radarId), { radarId }),
+  updateRadar: (radarId: string, input: RadarUpdateInput) => call<RadarRecord>('radars_update', () => webApi.updateRadar(radarId, input), { radarId, input }),
+  pauseRadar: (radarId: string) => call<RadarRecord>('radars_pause', () => webApi.pauseRadar(radarId), { radarId }),
+  resumeRadar: (radarId: string) => call<RadarRecord>('radars_resume', () => webApi.resumeRadar(radarId), { radarId }),
+  deleteRadar: (radarId: string) => call<void>('radars_delete', () => webApi.deleteRadar(radarId), { radarId }),
+  sources: (page = 1, pageSize = 20) => call<SourcePage>('sources_list', () => webApi.sources(page, pageSize), { page, pageSize }),
+  radarSources: (radarId: string, page = 1, pageSize = 20) => call<SourcePage>('radar_sources_list', () => webApi.radarSources(radarId, page, pageSize), { radarId, page, pageSize }),
+  createSource: (input: SourceCreateInput) => call<SourceRecord>(
+    'sources_create',
+    () => webApi.createSource(input),
+    { input: { name: input.name, sourceType: input.sourceType, url: input.url, pollIntervalMinutes: input.pollIntervalMinutes } },
+  ),
+  bindSource: (radarId: string, sourceId: string) => call<void>('radar_sources_bind', () => webApi.bindSource(radarId, sourceId), { radarId, sourceId }),
+  unbindSource: (radarId: string, sourceId: string) => call<void>('radar_sources_unbind', () => webApi.unbindSource(radarId, sourceId), { radarId, sourceId }),
+  collectSource: (sourceId: string, idempotencyKey: string) => call<CollectionQueued>('sources_collect', () => webApi.collectSource(sourceId, idempotencyKey), { sourceId, idempotencyKey }),
+  collectionRun: (runId: string, sourceId: string) => call<CollectionRun>('collection_runs_get', () => webApi.collectionRun(runId, sourceId), { runId, sourceId }),
+  intelligence: (input:IntelligenceQuery) => call<IntelligencePage>('intelligence_list', () => webApi.intelligence(input), { input }),
+  intelligenceDetail: (analysisId:string, radarId:string) => call<IntelligenceDetail>('intelligence_get', () => webApi.intelligenceDetail(analysisId, radarId), { analysisId, radarId }),
+  bookmarks: (page=1,pageSize=20) => call<BookmarkPage>('bookmarks_list', () => webApi.bookmarks(page, pageSize), { page, pageSize }),
+  createBookmark: (input:BookmarkCreateInput) => call<Bookmark>('bookmarks_create', () => webApi.createBookmark(input), { input }),
+  updateBookmark: (bookmarkId:string,note:string|null) => call<Bookmark>('bookmarks_update', () => webApi.updateBookmark(bookmarkId, note), { bookmarkId, input: { note } }),
+  deleteBookmark: (bookmarkId:string) => call<void>('bookmarks_delete', () => webApi.deleteBookmark(bookmarkId), { bookmarkId }),
+  searchMemory: (input:MemorySearchInput) => call<MemorySearchResult>('memory_search', () => webApi.searchMemory(input), { input }),
+  opportunities: (input:OpportunityQuery) => call<OpportunityPage>('opportunities_list', () => webApi.opportunities(input), { input }),
+  opportunity: (opportunityId:string) => call<Opportunity>('opportunities_get', () => webApi.opportunity(opportunityId), { opportunityId }),
+  actionPayload: (opportunityId:string) => call<ActionPayload>('opportunities_action_payload', () => webApi.actionPayload(opportunityId), { opportunityId }),
+  notifications: (input:NotificationQuery) => call<NotificationPage>('notifications_list', () => webApi.notifications(input), { input }),
+  readNotification: (notificationId:string) => call<NotificationItem>('notifications_read', () => webApi.readNotification(notificationId), { notificationId }),
+  readAllNotifications: () => call<NotificationReadAll>('notifications_read_all', () => webApi.readAllNotifications()),
 };
 
 export const errorMessage = (error: unknown) => normalizeError(error);

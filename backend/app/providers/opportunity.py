@@ -16,6 +16,7 @@ import httpx
 
 from app.core.config import Settings
 from app.domains.opportunity_policy import ALL_DIMENSIONS
+from app.domains.policy_tender_grant_policy import is_policy_evaluation_request
 from app.domains.provider_ports import (
     OpportunityEvaluationProvider,
     OpportunityEvaluationRequest,
@@ -95,11 +96,19 @@ class OpenAICompatibleOpportunityProvider:
         *,
         repair_error: str | None = None,
     ) -> ProviderResponse:
+        policy_profile = is_policy_evaluation_request(
+            radar_name=request.radar_name,
+            radar_goal=request.radar_goal,
+            radar_keywords=request.radar_keywords,
+        )
         body = {
             "model": self.model,
             "temperature": 0,
             "messages": [
-                {"role": "system", "content": _system_message(repair_error)},
+                {
+                    "role": "system",
+                    "content": _system_message(repair_error, policy_profile=policy_profile),
+                },
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -160,11 +169,19 @@ class OpenAICompatibleOpportunityProvider:
                 await client.aclose()
 
 
-def _system_message(repair_error: str | None) -> str:
+def _system_message(repair_error: str | None, *, policy_profile: bool = False) -> str:
     system = (
         "Return only one JSON object matching the supplied strict schema. "
         "Do not include markdown or additional fields."
     )
+    if policy_profile:
+        system += (
+            " Evaluate this bilingual (CN/EN) policy, public tender, or grant notice against the "
+            "radar goal: fit=relevance and eligibility fit, expected_value=funding or contract "
+            "value, time_to_delivery=deadline feasibility and urgency, completion_probability and "
+            "low ambiguity=clarity and actionability, competition=applicant competitiveness, "
+            "risk=compliance and execution risk. Keep reason concise and read-only."
+        )
     if repair_error:
         system += f" Repair the prior response using this validation summary: {repair_error[:300]}"
     return system

@@ -17,6 +17,7 @@ RUN uv sync --locked --no-dev --no-install-project
 COPY alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
+COPY scripts/run_cloud_container.py ./scripts/run_cloud_container.py
 
 RUN useradd --create-home --uid 10001 flowtracer
 USER flowtracer

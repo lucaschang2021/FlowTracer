@@ -1,0 +1,80 @@
+services:
+  - type: web
+    name: flowtracer-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    dockerCommand: python scripts/run_cloud_container.py
+    healthCheckPath: /api/v1/health/live
+    envVars:
+      - key: FLOWTRACER_ENV
+        value: production
+      - key: FLOWTRACER_LOG_LEVEL
+        value: INFO
+      - key: FLOWTRACER_APP_VERSION
+        value: 0.1.0
+      - key: FLOWTRACER_API_HOST
+        value: 0.0.0.0
+      - key: FLOWTRACER_API_PORT
+        value: "8000"
+      - key: AUTO_MIGRATE
+        value: "true"
+      - key: EMBEDDED_WORKER
+        value: "true"
+      - key: ALLOW_LOCAL_LLM_HTTP
+        value: "false"
+      - key: ACCESS_TOKEN_TTL_MINUTES
+        value: "15"
+      - key: REFRESH_TOKEN_TTL_DAYS
+        value: "30"
+      - key: JWT_ISSUER
+        value: flowtracer-api
+      - key: JWT_AUDIENCE
+        value: flowtracer-desktop
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: CELERY_BROKER_URL
+        sync: false
+      - key: CELERY_RESULT_BACKEND
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: CORS_ALLOW_ORIGINS
+        sync: false
+      - key: AI_PROVIDER
+        value: fake
+      - key: AI_MODEL
+        value: flowtracer-fake-v1
+      - key: AI_BASE_URL
+        sync: false
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_RESPONSE_FORMAT
+        value: json_object
+      - key: AI_INPUT_COST_PER_MILLION
+        value: "0"
+      - key: AI_OUTPUT_COST_PER_MILLION
+        value: "0"
+      - key: EMBEDDING_PROVIDER
+        value: fake
+      - key: EMBEDDING_MODEL
+        value: flowtracer-fake-embedding-v1
+      - key: EMBEDDING_BASE_URL
+        sync: false
+      - key: EMBEDDING_API_KEY
+        sync: false
+      - key: EMBEDDING_INPUT_COST_PER_MILLION
+        value: "0"
+      - key: EMBEDDING_CHUNK_SIZE
+        value: "1200"
+      - key: EMBEDDING_CHUNK_OVERLAP
+        value: "200"
+      - key: FREE_BETA_MAX_RADARS
+        value: "3"
+      - key: FREE_BETA_MAX_SOURCES
+        value: "15"
+      - key: FREE_BETA_DAILY_ANALYSES
+        value: "50"

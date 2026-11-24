@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -49,6 +50,35 @@ def _constraint_name(exc: IntegrityError) -> str | None:
     return None
 
 
+async def _run_with_conflict(
+    session: AsyncSession,
+    operation: Callable[[], Awaitable[None]],
+    *,
+    constraint: str,
+    code: str,
+    message: str,
+) -> None:
+    try:
+        await operation()
+    except IntegrityError as exc:
+        await session.rollback()
+        if _constraint_name(exc) == constraint:
+            raise AppError(status_code=409, code=code, message=message) from None
+        raise
+
+
+async def _flush_with_conflict(
+    session: AsyncSession,
+    *,
+    constraint: str,
+    code: str,
+    message: str,
+) -> None:
+    await _run_with_conflict(
+        session, session.flush, constraint=constraint, code=code, message=message
+    )
+
+
 async def _commit_with_conflict(
     session: AsyncSession,
     *,
@@ -56,13 +86,9 @@ async def _commit_with_conflict(
     code: str,
     message: str,
 ) -> None:
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        if _constraint_name(exc) == constraint:
-            raise AppError(status_code=409, code=code, message=message) from None
-        raise
+    await _run_with_conflict(
+        session, session.commit, constraint=constraint, code=code, message=message
+    )
 
 
 async def get_radar(
@@ -265,7 +291,12 @@ async def create_source(
         id=uuid4(), user_id=user_id, url=original_url, normalized_url=normalized_url, **values
     )
     session.add(source)
-    await session.flush()
+    await _flush_with_conflict(
+        session,
+        constraint="uq_sources_active_user_url",
+        code="source_url_conflict",
+        message="An active source with this URL already exists",
+    )
     session.add(SourceAcquisitionState(source_id=source.id))
     await _commit_with_conflict(
         session,

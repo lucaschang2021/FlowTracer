@@ -277,11 +277,8 @@ async def _apply_status(
             setattr(config, field, val)
         return True
     except Exception:
-        _log().warning(
-            "webhook_status_persist_failed",
-            user_id=str(config.user_id),
-            error_code=patch.error_code or "status_persist_error",
-        )
+        err = patch.error_code or "status_persist_error"
+        _log().warning("webhook_status_persist_failed", user_id=str(config.user_id), error_code=err)
         return False
 
 
@@ -297,6 +294,13 @@ async def _execute_send(
     log, uid = _log(), str(config.user_id)
     try:
         res = await send_op(target_from_config(config))
+        if not res.delivered:
+            raise wp.WebhookError(
+                "webhook_delivery_failed",
+                "Webhook delivery returned delivered=False",
+                retryable=True,
+                status_code=res.status_code,
+            )
     except Exception as exc:
         if isinstance(exc, wp.WebhookError):
             code, sc = sanitize_error_code(exc.code), exc.status_code
@@ -309,13 +313,8 @@ async def _execute_send(
         )
         return AlertDispatchOutcome(False, status_code=sc, error_code=code)
     await _apply_status(config, persist, success_patch)
-    log.info(
-        f"webhook_{kind}_dispatched",
-        user_id=uid,
-        provider=res.provider.value,
-        status_code=res.status_code,
-        **extra_log,
-    )
+    info = {"user_id": uid, "provider": res.provider.value, "status_code": res.status_code}
+    log.info(f"webhook_{kind}_dispatched", **info, **extra_log)
     return AlertDispatchOutcome(True, status_code=res.status_code)
 
 

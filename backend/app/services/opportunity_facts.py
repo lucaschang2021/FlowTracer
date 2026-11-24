@@ -44,9 +44,11 @@ _TZ_SUFFIX = (
 )
 _DATE_TZ_SUFFIX = r"(?:[ \t]*(?P<dtz>(?:UTC|GMT)[ \t]*[+-][ \t]*\d{1,2}(?::?\d{2})?))?"
 _TIME_TZ_PAT = (
-    rf"(?P<hh>\d{{1,2}})[:\uff1a时](?P<mm>\d{{1,2}})"
-    rf"(?:[:\uff1a分](?P<ss>\d{{1,2}})秒?(?:\.\d{{1,6}})?|分)?{_TZ_SUFFIX}"
+    r"(?P<hh>\d{1,2})(?:[:\uff1a](?P<mm>\d{2})(?:[:\uff1a](?P<ss>\d{2})(?:\.\d{1,6})?)?(?![:\uff1a\d])"
+    r"|时(?P<mm2>\d{1,2})(?:分(?:(?P<ss2>\d{1,2})秒?)?)?)"
+    rf"{_TZ_SUFFIX}(?![+-]\d)"
 )
+_NO_TRUNC_TIME = r"(?!T\d|[ \t]+\d{1,2}[:\uff1a]\d(?!\d))"
 _TZ_PARSE_RE = re.compile(
     r"^(?:(?:UTC|GMT)[ \t]*)?(?P<sign>[+-])[ \t]*(?P<h>\d{1,2})(?::?(?P<m>\d{2}))?$",
     re.IGNORECASE,
@@ -70,28 +72,29 @@ _NUM_PAT = r"\d+(?:,\d{3})*(?:\.\d+)?"
 _CN_DEADLINE_RE = re.compile(
     r"(?:截止时间|截止日期|投标截止|申报截止|报名截止|提交截止|递交截止|截标时间|受理截止)"
     r"[\s:\uff1a]*(?:(?P<y1>\d{4})\s*年\s*(?P<m1>\d{1,2})\s*月\s*(?P<d1>\d{1,2})\s*日"
-    r"|(?P<y2>\d{4})[-/.](?P<m2>\d{1,2})[-/.](?P<d2>\d{1,2}))"
-    rf"(?:(?:(?<=日)[ \t]*|[ \tT]+){_TIME_TZ_PAT})?{_DATE_TZ_SUFFIX}",
+    r"|(?P<y2>\d{4})[-/.](?P<m2>\d{1,2})[-/.](?P<d2>\d{1,2})(?!\d))"
+    rf"(?:(?:(?<=日)[ \t]*|[ \tT]+){_TIME_TZ_PAT}|{_NO_TRUNC_TIME}){_DATE_TZ_SUFFIX}",
     re.IGNORECASE,
 )
 _CN_BEFORE_DATE_RE = re.compile(
     r"(?P<y>\d{4})\s*年\s*(?P<m>\d{1,2})\s*月\s*(?P<d>\d{1,2})\s*日"
-    rf"(?:[ \t]*{_TIME_TZ_PAT})?{_DATE_TZ_SUFFIX}\s*(?:前(?:提交|申报|递交|报名|截止)|截止)",
+    rf"(?:[ \t]*{_TIME_TZ_PAT}|{_NO_TRUNC_TIME}){_DATE_TZ_SUFFIX}"
+    r"\s*(?:前(?:提交|申报|递交|报名|截止)|截止)",
     re.IGNORECASE,
 )
 _EN_DEADLINE_ISO_RE = re.compile(
-    rf"{_EN_DL_PREFIX}(?P<y>\d{{4}})-(?P<m>\d{{1,2}})-(?P<d>\d{{1,2}})"
-    rf"(?:[T \t]+{_TIME_TZ_PAT})?{_DATE_TZ_SUFFIX}",
+    rf"{_EN_DL_PREFIX}(?P<y>\d{{4}})-(?P<m>\d{{1,2}})-(?P<d>\d{{1,2}})(?!\d)"
+    rf"(?:[T \t]+{_TIME_TZ_PAT}|{_NO_TRUNC_TIME}){_DATE_TZ_SUFFIX}",
     re.IGNORECASE,
 )
 _EN_DEADLINE_MDY_RE = re.compile(
     rf"{_EN_DL_PREFIX}(?P<mon>{_EN_MONTH_PAT})\.?\s+(?P<d>\d{{1,2}}),?\s+(?P<y>\d{{4}})"
-    rf"(?:[ \t]+(?:at[ \t]+)?{_TIME_TZ_PAT})?{_DATE_TZ_SUFFIX}",
+    rf"(?:[ \t]+(?:at[ \t]+)?{_TIME_TZ_PAT}|{_NO_TRUNC_TIME}){_DATE_TZ_SUFFIX}",
     re.IGNORECASE,
 )
 _EN_DEADLINE_DMY_RE = re.compile(
     rf"{_EN_DL_PREFIX}(?P<d>\d{{1,2}})\s+(?P<mon>{_EN_MONTH_PAT})\.?,?\s+(?P<y>\d{{4}})"
-    rf"(?:[ \t]+(?:at[ \t]+)?{_TIME_TZ_PAT})?{_DATE_TZ_SUFFIX}",
+    rf"(?:[ \t]+(?:at[ \t]+)?{_TIME_TZ_PAT}|{_NO_TRUNC_TIME}){_DATE_TZ_SUFFIX}",
     re.IGNORECASE,
 )
 _CN_UNIT_BUDGET_RE = re.compile(
@@ -354,9 +357,9 @@ def _month_number(token: str) -> int | None:
 def _deadline_from_match(match: re.Match[str], y: int, m: int, d: int) -> datetime | None:
     tz = match.group("tz") or match.group("dtz")
     if match.group("hh") is not None:
-        return _build_utc(
-            y, m, d, int(match.group("hh")), int(match.group("mm")), int(match.group("ss") or 0), tz
-        )
+        mm = int(match.group("mm") or match.group("mm2"))
+        ss = int(match.group("ss") or match.group("ss2") or 0)
+        return _build_utc(y, m, d, int(match.group("hh")), mm, ss, tz)
     return _build_utc(y, m, d, tz=tz)
 
 
@@ -558,21 +561,22 @@ def extract_opportunity_facts(
         return None
     budget_min, budget_max, currency = _salary(posting)
     metadata = _client_metadata(posting)
-    combined = f"{title}\n{description}"
     if budget_min is None and budget_max is None and currency is None:
-        budget_min, budget_max, currency = extract_bilingual_budget(combined)
-    delivery = None
-    if posting:
-        raw_delivery = _text(posting.get("deliveryType"))
-        delivery = raw_delivery[:MAX_DELIVERY_TYPE] if raw_delivery else None
+        budget_min, budget_max, currency = extract_bilingual_budget(description)
+        if budget_min is None and budget_max is None and currency is None:
+            budget_min, budget_max, currency = extract_bilingual_budget(title)
+    raw_delivery = _text(posting.get("deliveryType")) if posting else None
+    delivery = raw_delivery[:MAX_DELIVERY_TYPE] if raw_delivery else None
     published_at = candidate.published_at
     if published_at is None:
         published_at = _iso_datetime(posting.get("datePosted")) if posting else None
     deadline = _iso_datetime(posting.get("validThrough")) if posting else None
     if deadline is None:
-        deadline = extract_bilingual_deadline(combined)
+        deadline = extract_bilingual_deadline(description) or extract_bilingual_deadline(title)
     _augment_policy_metadata(
-        metadata, combined, allow_region=(profile_version != PROFILE_VERSION or posting is None)
+        metadata,
+        f"{description}\n{title}",
+        allow_region=(profile_version != PROFILE_VERSION or posting is None),
     )
     effort = _decimal_of(posting.get("estimatedEffortHours")) if posting else None
     facts = OpportunityFacts(

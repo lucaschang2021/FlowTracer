@@ -1421,3 +1421,122 @@ async def test_sqlite_orm_ineligible_items_and_partial_cursor_advance_cleanly() 
     assert [item.title for _, item in sender.alerts] == ["High Score Notice"]
     assert WebhookStatusPatch().to_values() == {}
     assert n_high.id is not None
+
+
+async def test_sqlite_orm_delivered_false_result_fails_closed_at_item_25_and_retries() -> None:
+    factory = _SqliteSessionFactory()
+    base = datetime(2026, 11, 23, 8, 30, tzinfo=UTC)
+    t1 = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    notifs: list[Notification] = []
+    with factory.sync_session() as s:
+        user, radar, src, art, snap, _ = _seed_user_environment(
+            s, email="delivered_false@example.com", webhook_url=FEISHU_URL
+        )
+        for idx in range(1, 52):
+            notifs.append(
+                _seed_opportunity_notification(
+                    s,
+                    user_id=user.id,
+                    radar_id=radar.id,
+                    source_id=src.id,
+                    artifact_id=art.id,
+                    snapshot_id=snap.id,
+                    title=f"Notice #{idx:02d}",
+                    created_at=base + timedelta(seconds=idx * 10),
+                    notification_id=UUID(f"00000000-0000-4000-d000-{idx:012x}"),
+                )
+            )
+        s.commit()
+
+    class FalseResultOn25Sender(RecordingSender):
+        def __init__(self) -> None:
+            super().__init__()
+            self.return_false_on_25 = True
+            self.attempted: list[str] = []
+
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            self.attempted.append(item.title)
+            if self.return_false_on_25 and item.title == "Notice #25":
+                return WebhookDeliveryResult(
+                    delivered=False,
+                    provider=target.provider,
+                    status_code=503,
+                    payload_bytes=128,
+                )
+            return await super().send_alert(target, item)
+
+        async def send_daily_digest(
+            self, target: WebhookTarget, digest: DailyDigest
+        ) -> WebhookDeliveryResult:
+            return WebhookDeliveryResult(
+                delivered=False,
+                provider=target.provider,
+                status_code=503,
+                payload_bytes=256,
+            )
+
+    sender = FalseResultOn25Sender()
+    # Direct unit check: delivered=False on alert or digest returns failed outcome & error_code.
+    unit_cfg = FakeWebhookConfig(user_id=user.id)
+    digest_out = await dispatch_digest_for_user(
+        unit_cfg, [_candidate(user_id=user.id, score=Decimal("90"))], sender=sender, now=t1
+    )
+    assert digest_out.delivered is False
+    assert digest_out.status_code == 503
+    assert digest_out.error_code == "webhook_delivery_failed"
+    assert unit_cfg.last_error_code == "webhook_delivery_failed"
+    assert unit_cfg.last_digest_sent_at is None
+    assert unit_cfg.last_sent_at is None
+
+    # Pass 1: #1..#24 succeed, #25 returns delivered=False (no exception) -> fails closed & halts!
+    with structlog.testing.capture_logs() as cap_logs:
+        delivered_1 = await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            batch_size=50,
+            sender=sender,
+            now=t1,
+        )
+    assert delivered_1 == 24
+    assert sender.attempted == [f"Notice #{i:02d}" for i in range(1, 26)]
+    assert any(
+        entry.get("event") == "webhook_alert_dispatch_failed"
+        and entry.get("error_code") == "webhook_delivery_failed"
+        and entry.get("status_code") == 503
+        for entry in cap_logs
+    )
+    assert FEISHU_HOOK_ID not in json.dumps(cap_logs, ensure_ascii=False)
+    with factory.sync_session() as s:
+        cfg = s.get(UserWebhookConfig, user.id)
+        assert cfg is not None
+        assert _utc_norm(cfg.last_alert_cursor_at) == notifs[23].created_at
+        assert cfg.last_alert_cursor_id == notifs[23].id
+        assert cfg.last_error_code == "webhook_delivery_failed"
+
+    # Pass 2 after recovery: delivers #25..#51 intact with 0 drops and 0 duplicates.
+    sender.return_false_on_25 = False
+    t2 = t1 + timedelta(hours=2)
+    delivered_2 = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        lookback_minutes=15,
+        batch_size=50,
+        sender=sender,
+        now=t2,
+    )
+    assert delivered_2 == 27
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            batch_size=50,
+            sender=sender,
+            now=t2 + timedelta(minutes=5),
+        )
+        == 0
+    )
+    assert [item.title for _, item in sender.alerts] == [f"Notice #{i:02d}" for i in range(1, 52)]
+    with factory.sync_session() as s:
+        cfg = s.get(UserWebhookConfig, user.id)
+        assert cfg is not None
+        assert _utc_norm(cfg.last_alert_cursor_at) == notifs[50].created_at
+        assert cfg.last_alert_cursor_id == notifs[50].id
+        assert cfg.last_error_code is None
+        assert _utc_norm(cfg.last_sent_at) == t2

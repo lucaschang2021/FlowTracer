@@ -2220,3 +2220,59 @@ class TestWave4Remediation:
         # Second pass is idempotent: no pending pairs remain after scoring.
         assert await _pending_pairs(factory, batch_size=10) == []  # type: ignore[arg-type]
         engine.dispose()
+
+    def test_truncated_title_and_partial_colon_time_never_corrupt_deadline_or_budget(self) -> None:
+        from app.services.acquisition_types import RawCandidate
+        from app.services.opportunity_facts import (
+            extract_bilingual_deadline,
+            extract_opportunity_facts,
+        )
+
+        # Truncated colon minutes/seconds/offsets must NOT falsely parse as 17:00 UTC.
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T17:0") is None
+        assert extract_bilingual_deadline("Deadline: 2026-12-31 17:0") is None
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T17:00:0") is None
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T17:00:00+08:0") is None
+        # Chinese 时/分 formats continue to parse accurately.
+        assert extract_bilingual_deadline("截止时间: 2026年12月31日 17时30分") == datetime(
+            2026, 12, 31, 17, 30, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("截止时间: 2026年12月31日 17时5分+08:00") == datetime(
+            2026, 12, 31, 9, 5, 0, tzinfo=UTC
+        )
+
+        # Description is searched BEFORE title so a truncated title chopping `+08:00` or
+        # `million` never shadows the complete untruncated values in description.
+        cand = RawCandidate(
+            external_id="trunc-1",
+            canonical_url="https://grants.example.gov/calls/trunc-1",
+            title="AI Grant Call USD 2-5 Deadline: 2026-12-31T17:00:00",
+            raw_text=(
+                "AI Grant Call USD 2-5 million "
+                "Deadline: 2026-12-31T17:00:00+08:00 "
+                "Open to SMEs and research institutions."
+            ),
+            content_type="application/pdf",
+        )
+        extracted = extract_opportunity_facts(cand, None, profile_version=POLICY_PROFILE_VERSION)
+        assert extracted is not None
+        assert extracted.facts.deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert extracted.facts.budget_min == Decimal("2000000.00")
+        assert extracted.facts.budget_max == Decimal("5000000.00")
+        assert extracted.facts.currency == "USD"
+
+        # Title fallback still works when deadline/budget only appear in title.
+        title_only = RawCandidate(
+            external_id="title-only-1",
+            canonical_url="https://grants.example.gov/calls/title-only-1",
+            title="AI Grant USD 2-5 million Deadline: 2026-12-31T17:00:00+08:00",
+            raw_text="Eligible applicants: SMEs and universities.",
+            content_type="text/html",
+        )
+        extracted_title = extract_opportunity_facts(
+            title_only, None, profile_version=POLICY_PROFILE_VERSION
+        )
+        assert extracted_title is not None
+        assert extracted_title.facts.deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert extracted_title.facts.budget_min == Decimal("2000000.00")
+        assert extracted_title.facts.budget_max == Decimal("5000000.00")

@@ -8,6 +8,8 @@ bomb vectors) with zero external fixtures or network calls.
 from __future__ import annotations
 
 import zlib
+from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
@@ -384,3 +386,72 @@ class TestPdfAcquisitionPipelineIntegration:
         with pytest.raises(CollectionError) as raised:
             narrowed_site.validate_content_type("application/pdf")
         assert raised.value.code == "site_policy_denied"
+
+    def test_untitled_pdf_crossing_160_char_boundary_preserves_deadline_offset_and_budget_range(
+        self,
+    ) -> None:
+        # Case 1: char 160 falls right inside `Deadline: 2026-12-31T17:00:00+08:00` at `T17:0`.
+        marker_1 = "Deadline: 2026-12-31T17:0"
+        pad_1 = "Federal Research Grant Notice " + ("A" * (160 - 30 - len(marker_1) - 1)) + " "
+        line_1 = f"{pad_1}Deadline: 2026-12-31T17:00:00+08:00 Funding USD 2-5 million for SMEs"
+        assert line_1[:160].endswith(marker_1)
+        pdf_1 = _build_pdf([(b"", b"BT (" + line_1.encode("ascii") + b") Tj ET")])
+        resp_1 = FetchResponse(
+            final_url="https://grants.example.gov/nofo-long.pdf",
+            content_type="application/pdf",
+            body=pdf_1,
+        )
+        parsed_1 = parse_pdf(resp_1, "https://grants.example.gov/nofo-long.pdf")
+        cand_1 = parsed_1.candidates[0]
+        assert cand_1.title is not None
+        assert len(cand_1.title) <= 160
+        assert not cand_1.title.endswith("2026-12-31T17:0")
+        ext_1 = extract_opportunity_facts(
+            cand_1, resp_1.body, profile_version="policy-tender-grant-v1"
+        )
+        assert ext_1 is not None
+        assert ext_1.facts.deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert ext_1.facts.budget_min == Decimal("2000000.00")
+        assert ext_1.facts.budget_max == Decimal("5000000.00")
+        assert ext_1.facts.currency == "USD"
+
+        # Case 2: char 160 slices right before `+08:00` on a single-line PDF.
+        marker_2 = "Deadline: 2026-12-31T17:00:00"
+        pad_2 = "International Grant Call " + ("B" * (160 - 25 - len(marker_2) - 1)) + " "
+        line_2 = f"{pad_2}Deadline: 2026-12-31T17:00:00+08:00 Award USD 2-5 million"
+        assert line_2[:160].endswith(marker_2)
+        pdf_2 = _build_pdf([(b"", b"BT (" + line_2.encode("ascii") + b") Tj ET")])
+        resp_2 = FetchResponse(
+            final_url="https://grants.example.gov/nofo-tz-cut.pdf",
+            content_type="application/pdf",
+            body=pdf_2,
+        )
+        cand_2 = parse_pdf(resp_2, "https://grants.example.gov/nofo-tz-cut.pdf").candidates[0]
+        ext_2 = extract_opportunity_facts(
+            cand_2, resp_2.body, profile_version="policy-tender-grant-v1"
+        )
+        assert ext_2 is not None
+        assert ext_2.facts.deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert ext_2.facts.budget_min == Decimal("2000000.00")
+        assert ext_2.facts.budget_max == Decimal("5000000.00")
+
+        # Case 3: char 160 slices right between `USD 2-5` and ` million`.
+        marker_3 = "USD 2-5"
+        pad_3 = "National Grant Funding " + ("C" * (160 - 23 - len(marker_3) - 1)) + " "
+        line_3 = f"{pad_3}USD 2-5 million Deadline: 2026-12-31T17:00:00+08:00"
+        assert line_3[:160].endswith(marker_3)
+        pdf_3 = _build_pdf([(b"", b"BT (" + line_3.encode("ascii") + b") Tj ET")])
+        resp_3 = FetchResponse(
+            final_url="https://grants.example.gov/nofo-budget-cut.pdf",
+            content_type="application/pdf",
+            body=pdf_3,
+        )
+        cand_3 = parse_pdf(resp_3, "https://grants.example.gov/nofo-budget-cut.pdf").candidates[0]
+        ext_3 = extract_opportunity_facts(
+            cand_3, resp_3.body, profile_version="policy-tender-grant-v1"
+        )
+        assert ext_3 is not None
+        assert ext_3.facts.budget_min == Decimal("2000000.00")
+        assert ext_3.facts.budget_max == Decimal("5000000.00")
+        assert ext_3.facts.currency == "USD"
+        assert ext_3.facts.deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)

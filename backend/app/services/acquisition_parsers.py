@@ -171,16 +171,25 @@ def _decode_html(body: bytes, content_type: str) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+def _fallback_pdf_title(raw_text: str) -> str | None:
+    first_line = next((line.strip() for line in raw_text.split("\n") if line.strip()), "")
+    if len(first_line) <= 160:
+        return first_line or None
+    clipped = first_line[:160]
+    if first_line[160:161] and not first_line[160:161].isspace():
+        cut = clipped.rfind(" ")
+        if cut >= 40:
+            clipped = clipped[:cut]
+    return clipped.rstrip() or first_line[:160]
+
+
 def parse_pdf(response: FetchResponse, source_normalized_url: str) -> ParseResult:
     extracted = extract_pdf_text(response.body)
     raw_text = normalize_text(extracted.text)
     if not raw_text:
         raise CollectionError("empty_content", "PDF contains no readable text")
     canonical = _canonical_url(response.final_url, response.final_url)
-    title = normalize_text(extracted.title) if extracted.title else None
-    if not title:
-        first_line = next((line.strip() for line in raw_text.split("\n") if line.strip()), "")
-        title = first_line[:160] or None
+    title = normalize_text(extracted.title) if extracted.title else _fallback_pdf_title(raw_text)
     metadata = {"page_count": extracted.page_count} if extracted.page_count else {}
     return ParseResult(
         candidates=[

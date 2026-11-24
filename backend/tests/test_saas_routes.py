@@ -21,6 +21,7 @@ from app.models import UserWebhookConfig
 from app.models.entities import (
     AcquisitionMode,
     Analysis,
+    AnalysisStatus,
     DiscoveryMode,
     Radar,
     RadarSource,
@@ -69,8 +70,7 @@ class FakeAsyncSession:
     def add(self, obj: Any) -> None:
         self.pending.append(obj)
 
-    async def commit(self) -> None:
-        self.commit_count += 1
+    async def flush(self) -> None:
         for obj in self.pending:
             if isinstance(obj, Radar):
                 if obj not in self.radars:
@@ -88,6 +88,10 @@ class FakeAsyncSession:
                 self.analyses.append(obj)
         self.pending.clear()
 
+    async def commit(self) -> None:
+        self.commit_count += 1
+        await self.flush()
+
     async def rollback(self) -> None:
         self.pending.clear()
 
@@ -95,7 +99,7 @@ class FakeAsyncSession:
         compiled = statement.compile()
         sql = str(compiled)
         params = compiled.params
-        if "count(*)" in sql.lower():
+        if "count(" in sql.lower():
             return self._eval_count(sql, params)
         if "FROM radars" in sql:
             user_id = params["user_id_1"]
@@ -143,12 +147,15 @@ class FakeAsyncSession:
     def _eval_count(self, sql: str, params: dict[str, Any]) -> int:
         user_id = params["user_id_1"]
         if "FROM analyses" in sql:
-            day_start = params["created_at_1"]
+            day_start = next(val for val in params.values() if isinstance(val, datetime))
             user_radar_ids = {item.id for item in self.radars if item.user_id == user_id}
+            active_statuses = {AnalysisStatus.RUNNING, AnalysisStatus.COMPLETED}
             return sum(
                 1
                 for item in self.analyses
-                if item.radar_id in user_radar_ids and item.created_at >= day_start
+                if item.radar_id in user_radar_ids
+                and item.status in active_statuses
+                and (item.updated_at or item.created_at) >= day_start
             )
         if "FROM radars" in sql:
             return sum(
@@ -381,9 +388,27 @@ async def test_free_beta_quotas_enforce_radar_source_and_daily_analysis_limits(
     radar_id = session.radars[0].id
     session.analyses.extend(
         [
-            Analysis(id=uuid4(), radar_id=radar_id, created_at=yesterday),
-            Analysis(id=uuid4(), radar_id=radar_id, created_at=now - timedelta(hours=2)),
-            Analysis(id=uuid4(), radar_id=radar_id, created_at=now - timedelta(hours=1)),
+            Analysis(
+                id=uuid4(),
+                radar_id=radar_id,
+                status=AnalysisStatus.COMPLETED,
+                created_at=yesterday,
+                updated_at=yesterday,
+            ),
+            Analysis(
+                id=uuid4(),
+                radar_id=radar_id,
+                status=AnalysisStatus.COMPLETED,
+                created_at=now - timedelta(hours=2),
+                updated_at=now - timedelta(hours=2),
+            ),
+            Analysis(
+                id=uuid4(),
+                radar_id=radar_id,
+                status=AnalysisStatus.RUNNING,
+                created_at=now - timedelta(hours=1),
+                updated_at=now - timedelta(hours=1),
+            ),
         ]
     )
     with pytest.raises(AppError) as quota_err:
@@ -560,9 +585,26 @@ async def test_webhook_test_delivery_success_failure_and_unconfigured(
         ok_test = await client.post("/api/v1/webhooks/test")
         after_ok = await client.get("/api/v1/webhooks/config")
 
+        cursor_at = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+        cursor_id = uuid4()
+        digest_at = datetime(2026, 11, 23, 1, 0, tzinfo=UTC)
+        stored_cfg = session.webhook_configs[user.id]
+        stored_cfg.last_alert_cursor_at = cursor_at
+        stored_cfg.last_alert_cursor_id = cursor_id
+        stored_cfg.last_digest_sent_at = digest_at
+
+        ok_test_again = await client.post("/api/v1/webhooks/test")
+        assert ok_test_again.status_code == 200
+        assert stored_cfg.last_alert_cursor_at == cursor_at
+        assert stored_cfg.last_alert_cursor_id == cursor_id
+        assert stored_cfg.last_digest_sent_at == digest_at
+
         mode["fail"] = True
         failed_test = await client.post("/api/v1/webhooks/test")
         after_fail = await client.get("/api/v1/webhooks/config")
+        assert stored_cfg.last_alert_cursor_at == cursor_at
+        assert stored_cfg.last_alert_cursor_id == cursor_id
+        assert stored_cfg.last_digest_sent_at == digest_at
 
     assert unconfigured.status_code == 404
     assert unconfigured.json()["error"]["code"] == "webhook_not_configured"
@@ -587,7 +629,7 @@ async def test_webhook_test_delivery_success_failure_and_unconfigured(
         "error_code": "provider_rejected",
     }
     assert after_fail.json()["last_error_code"] == "provider_rejected"
-    assert len(seen_calls) == 2
+    assert len(seen_calls) == 3
     assert seen_calls[0][0].provider is WebhookProvider.SLACK
     assert seen_calls[0][1].recommendation == "act_now"
 
@@ -605,6 +647,9 @@ def test_user_webhook_config_model_and_migration_0010_contract() -> None:
         "daily_digest_enabled",
         "last_sent_at",
         "last_error_code",
+        "last_alert_cursor_at",
+        "last_alert_cursor_id",
+        "last_digest_sent_at",
         "created_at",
         "updated_at",
     }

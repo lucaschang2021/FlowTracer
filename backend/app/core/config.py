@@ -12,6 +12,13 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 TEST_LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 LOCAL_LLM_HTTP_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "host.docker.internal"})
+KNOWN_EXAMPLE_JWT_SECRETS = frozenset(
+    {
+        "local-example-only-change-before-any-shared-deployment",
+        "unit-test-jwt-secret-at-least-32-bytes-long",
+        "openapi-export-placeholder-at-least-32-bytes",
+    }
+)
 _CORS_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _MODEL_ERROR_VARIABLES = (
     "AI_BASE_URL",
@@ -23,6 +30,7 @@ _MODEL_ERROR_VARIABLES = (
     "EMBEDDING_API_KEY",
     "EMBEDDING_CHUNK_OVERLAP",
     "EMBEDDING_CHUNK_SIZE",
+    "JWT_SECRET",
 )
 
 
@@ -231,6 +239,15 @@ class Settings(BaseSettings):
         if len(value.get_secret_value().encode("utf-8")) < 32:
             raise ValueError("must contain at least 32 bytes")
         return value
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> Settings:
+        if (
+            self.environment == "production"
+            and self.jwt_secret.get_secret_value().strip() in KNOWN_EXAMPLE_JWT_SECRETS
+        ):
+            raise ValueError("JWT_SECRET must not use a checked-in example secret in production")
+        return self
 
     @model_validator(mode="after")
     def validate_ai_provider(self) -> Settings:

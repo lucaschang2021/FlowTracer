@@ -1008,4 +1008,83 @@ describe('Wave 2 preset catalog & webhook settings endpoints', () => {
     await expect(desktopApi.testWebhook()).rejects.toMatchObject({ kind: 'web_only_feature' });
     expect(invoke).not.toHaveBeenCalled();
   });
+
+  it('serializes deadline_after in Web mode, rejects invalid windows, and strips deadlineAfter in Tauri mode', async () => {
+    const storage = memoryStorage();
+    const seenUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.endsWith('/auth/login')) return jsonResponse(rawAuth(), 200);
+      if (url.startsWith('/api/v1/opportunities?')) {
+        return jsonResponse({ items: [], page: 1, page_size: 10, total: 0 }, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const api = createWebApi({ baseUrl: '/api/v1', fetchImpl: fetchMock, storage });
+    await api.login('analyst@example.com', 'super-secret-password');
+
+    await api.opportunities({
+      page: 1,
+      pageSize: 10,
+      status: 'active',
+      deadlineAfter: '2026-11-23T00:00:00Z',
+      deadline: '2026-11-30T00:00:00Z',
+    });
+    const lastUrl = new URL(`http://127.0.0.1${seenUrls.at(-1)}`);
+    expect(lastUrl.pathname).toBe('/api/v1/opportunities');
+    expect(lastUrl.searchParams.get('status')).toBe('active');
+    expect(lastUrl.searchParams.get('deadline_after')).toBe('2026-11-23T00:00:00Z');
+    expect(lastUrl.searchParams.get('deadline')).toBe('2026-11-30T00:00:00Z');
+
+    const beforeInvalid = seenUrls.length;
+    await expect(
+      api.opportunities({
+        page: 1,
+        pageSize: 10,
+        status: 'active',
+        deadlineAfter: '2026-11-23T00:00:00',
+        deadline: '2026-11-30T00:00:00Z',
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_input' });
+    await expect(
+      api.opportunities({
+        page: 1,
+        pageSize: 10,
+        status: 'active',
+        deadlineAfter: '2026-12-01T00:00:00Z',
+        deadline: '2026-11-30T00:00:00Z',
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_input' });
+    expect(seenUrls.length).toBe(beforeInvalid);
+
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, location: { origin: 'http://tauri.localhost' } });
+    vi.mocked(invoke).mockResolvedValueOnce({ items: [], page: 1, pageSize: 10, total: 0 });
+    await desktopApi.opportunities({
+      page: 1,
+      pageSize: 10,
+      radarId: null,
+      status: 'active',
+      recommendation: null,
+      minScore: null,
+      currency: null,
+      deadline: '2026-11-30T00:00:00Z',
+      deadlineAfter: '2026-11-23T00:00:00Z',
+    });
+    expect(invoke).toHaveBeenCalledWith('opportunities_list', {
+      input: {
+        page: 1,
+        pageSize: 10,
+        radarId: null,
+        status: 'active',
+        recommendation: null,
+        minScore: null,
+        currency: null,
+        deadline: '2026-11-30T00:00:00Z',
+      },
+    });
+    const invokedInput = (vi.mocked(invoke).mock.calls[0]?.[1] as { input: Record<string, unknown> }).input;
+    expect('deadlineAfter' in invokedInput).toBe(false);
+  });
 });

@@ -36,6 +36,7 @@ async def list_opportunities(
     recommendation: OpportunityRecommendationParam | None = None,
     min_score: Decimal | None = Query(None, ge=0, le=100),
     currency: str | None = Query(None, min_length=3, max_length=3, pattern="^[A-Z]{3}$"),
+    deadline_after: datetime | None = Query(None),
     deadline_before: datetime | None = Query(None, alias="deadline"),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
@@ -50,6 +51,7 @@ async def list_opportunities(
         recommendation=recommendation,
         min_score=min_score,
         currency=currency,
+        deadline_after=deadline_after,
         deadline_before=deadline_before,
     )
     return OpportunityPage(

@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.models.entities import (
     Radar,
@@ -19,6 +20,7 @@ from app.models.entities import (
     SourceType,
 )
 from app.schemas.resources import RadarCreate, RadarUpdate, SourceCreate, SourceUpdate
+from app.services.saas_quotas import enforce_radar_quota, enforce_source_quota
 from app.services.url_normalization import normalize_source_url
 
 
@@ -114,7 +116,16 @@ async def list_radars(
     return items, total
 
 
-async def create_radar(session: AsyncSession, *, user_id: UUID, payload: RadarCreate) -> Radar:
+async def create_radar(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    payload: RadarCreate,
+    settings: Settings | None = None,
+) -> Radar:
+    await enforce_radar_quota(
+        session, user_id=user_id, settings=settings or get_settings(), additional=1
+    )
     radar = Radar(user_id=user_id, **payload.model_dump())
     session.add(radar)
     await _commit_with_conflict(
@@ -236,15 +247,25 @@ def _ensure_supported_source_type(source_type: SourceType) -> None:
         )
 
 
-async def create_source(session: AsyncSession, *, user_id: UUID, payload: SourceCreate) -> Source:
+async def create_source(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    payload: SourceCreate,
+    settings: Settings | None = None,
+) -> Source:
     _ensure_supported_source_type(payload.source_type)
     original_url, normalized_url = normalize_source_url(payload.url)
+    await enforce_source_quota(
+        session, user_id=user_id, settings=settings or get_settings(), additional=1
+    )
     values = payload.model_dump(exclude={"url"})
     values["acquisition_profile"] = payload.acquisition_profile.storage_dict()
     source = Source(
         id=uuid4(), user_id=user_id, url=original_url, normalized_url=normalized_url, **values
     )
     session.add(source)
+    await session.flush()
     session.add(SourceAcquisitionState(source_id=source.id))
     await _commit_with_conflict(
         session,

@@ -118,6 +118,7 @@ def test_production_env_and_optional_saas_defaults(
     monkeypatch: pytest.MonkeyPatch, test_environment: None
 ) -> None:
     monkeypatch.setenv("FLOWTRACER_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET", "prod-unique-signing-secret-at-least-32-bytes")
     monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
     monkeypatch.delenv("ALLOW_LOCAL_LLM_HTTP", raising=False)
     monkeypatch.delenv("AI_RESPONSE_FORMAT", raising=False)
@@ -127,6 +128,28 @@ def test_production_env_and_optional_saas_defaults(
     assert settings.cors_allow_origins == ()
     assert settings.allow_local_llm_http is False
     assert settings.ai_response_format == "json_schema"
+
+
+@pytest.mark.parametrize(
+    "example_secret",
+    [
+        "local-example-only-change-before-any-shared-deployment",
+        "unit-test-jwt-secret-at-least-32-bytes-long",
+        "openapi-export-placeholder-at-least-32-bytes",
+    ],
+)
+def test_production_env_rejects_checked_in_example_jwt_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    test_environment: None,
+    example_secret: str,
+) -> None:
+    monkeypatch.setenv("FLOWTRACER_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET", example_secret)
+
+    with pytest.raises(ConfigurationError) as error:
+        load_settings()
+    assert "JWT_SECRET" in str(error.value)
+    assert example_secret not in str(error.value)
 
 
 def test_invalid_cors_and_response_format_fail_fast_without_leaking_values(

@@ -96,11 +96,18 @@
 
 **方式 1：SaaS Web MVP 本地栈（含 API + Worker + Beat + Postgres + Redis）**
 
+> **分支说明：** `infra/compose.saas.yaml`、`scripts/dev-web-mvp.ps1` 与 `render.yaml` 当前位于 `feat/saas-web-mvp` 分支（待合并至 `main`），克隆时请显式指定 `-b feat/saas-web-mvp`。
+> **安全要求：** `infra/compose.saas.yaml` 默认仅绑定本机回环地址（`127.0.0.1`）且拒绝缺失独立密钥的启动——必须提供唯一的 `JWT_SECRET`（≥ 32 字节，不得使用仓库公开示例值）与 `POSTGRES_PASSWORD`。
+
 ```bash
-git clone https://github.com/lucaschang2021/FlowTracer.git
+git clone -b feat/saas-web-mvp https://github.com/lucaschang2021/FlowTracer.git
 cd FlowTracer
 
-# 启动后端 5 服务栈（默认使用 fake AI/Embedding，可按 backend/.env.example 接入 Ollama 或云端模型）
+# 生成本次部署专属密钥（切勿复用示例值）
+export JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36))')"
+export POSTGRES_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+
+# 启动后端 5 服务栈（默认仅监听 127.0.0.1，默认使用 fake AI/Embedding，可按 backend/.env.example 接入 Ollama 或云端模型）
 docker compose -f infra/compose.saas.yaml up -d --build postgres redis
 docker compose -f infra/compose.saas.yaml run --rm api alembic upgrade head
 docker compose -f infra/compose.saas.yaml up -d --build api worker beat
@@ -109,7 +116,7 @@ docker compose -f infra/compose.saas.yaml up -d --build api worker beat
 curl http://127.0.0.1:8000/api/v1/health/ready
 ```
 
-Windows 宿主机也可使用一键辅助脚本 [`scripts/dev-web-mvp.ps1`](scripts/dev-web-mvp.ps1)（自动加载 `backend/.env`、执行迁移并探活 `/api/v1/health/ready`）：
+Windows 宿主机也可使用一键辅助脚本 [`scripts/dev-web-mvp.ps1`](scripts/dev-web-mvp.ps1)（自动加载 `backend/.env`、为本地缺失密钥生成独立随机 `JWT_SECRET` / `POSTGRES_PASSWORD`、执行迁移并探活 `/api/v1/health/ready`）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/dev-web-mvp.ps1
@@ -228,7 +235,8 @@ FlowTracer/
 
 1. **Path A — 10-Minute $0 Cloud Deployment (No Local Docker):** Follow [docs/CLOUD-FREE-DEPLOY.md](docs/CLOUD-FREE-DEPLOY.md) using Neon/Supabase (Postgres + `pgvector`), Upstash (TLS Redis), Render Blueprint (`render.yaml`) or Koyeb (single 512 MiB Docker container), and Cloudflare Pages / Vercel.
 2. **Path B — Local Development:**
-   - Backend stack: `docker compose -f infra/compose.saas.yaml up -d --build postgres redis`, run `alembic upgrade head`, then `up -d api worker beat` (or on Windows run `powershell -ExecutionPolicy Bypass -File scripts/dev-web-mvp.ps1`; classic 4-service stack remains in `infra/compose.yaml`).
+   - Clone the Beta branch (`infra/compose.saas.yaml`, `scripts/dev-web-mvp.ps1`, and `render.yaml` currently live on `feat/saas-web-mvp` until merged into `main`): `git clone -b feat/saas-web-mvp https://github.com/lucaschang2021/FlowTracer.git && cd FlowTracer`.
+   - Backend stack (`infra/compose.saas.yaml` binds loopback `127.0.0.1` by default and refuses to start without unique secrets): export unique `JWT_SECRET` (32+ bytes, never the checked-in example value) and `POSTGRES_PASSWORD`, then run `docker compose -f infra/compose.saas.yaml up -d --build postgres redis`, `alembic upgrade head`, and `up -d --build api worker beat` (or on Windows run `powershell -ExecutionPolicy Bypass -File scripts/dev-web-mvp.ps1`, which generates unique local secrets automatically; the classic 4-service stack remains in `infra/compose.yaml`).
    - Frontend dev server (port `1420` with `/api` proxy to `127.0.0.1:8000`): `cd frontend && npm ci && npm run dev`.
 
 ### Verification Evidence & Known Boundaries

@@ -76,6 +76,7 @@ async def list_opportunities(
     min_score: Decimal | None,
     currency: str | None,
     deadline_before: datetime | None,
+    deadline_after: datetime | None = None,
 ) -> tuple[list[tuple[OpportunityItem, OpportunityScore | None]], int]:
     latest = _latest_score_id_subquery(radar_id)
     predicates = [OpportunityItem.user_id == user_id]
@@ -96,6 +97,9 @@ async def list_opportunities(
         predicates.append(OpportunityItem.status == status)
     if currency is not None:
         predicates.append(OpportunityItem.currency == currency)
+    if deadline_after is not None:
+        predicates.append(OpportunityItem.deadline.is_not(None))
+        predicates.append(OpportunityItem.deadline >= deadline_after)
     if deadline_before is not None:
         predicates.append(OpportunityItem.deadline.is_not(None))
         predicates.append(OpportunityItem.deadline <= deadline_before)

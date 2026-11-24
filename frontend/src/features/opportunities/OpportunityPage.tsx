@@ -20,6 +20,7 @@ type Filters = {
   minScore: string;
   currency: string;
   deadline: string;
+  deadlineAfter: string;
 };
 type Translate = (zh: string, en: string) => string;
 type UrgencyTone = 'expired' | 'urgent' | 'soon' | 'normal';
@@ -27,7 +28,7 @@ type DeadlineBadge = { tone: UrgencyTone; label: string; dateText: string };
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
-const empty: Filters = { radarId: '', status: '', recommendation: '', minScore: '', currency: '', deadline: '' };
+const empty: Filters = { radarId: '', status: '', recommendation: '', minScore: '', currency: '', deadline: '', deadlineAfter: '' };
 
 const message = (value: unknown) => {
   const e = errorMessage(value);
@@ -88,8 +89,8 @@ function getDeadlineBadge(deadline: string | null, status: OpportunityStatus, t:
   return { tone: 'normal', label: t(`剩余 ${days} 天`, `${days}d left`), dateText };
 }
 
-function toDatetimeLocalValue(daysFromNow: number): string {
-  const target = new Date(Date.now() + daysFromNow * DAY_MS);
+function toDatetimeLocalValue(daysFromNow: number, baseNow: Date = new Date()): string {
+  const target = new Date(baseNow.getTime() + daysFromNow * DAY_MS);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`;
 }
@@ -200,6 +201,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
     setError('');
     const min = filters.minScore === '' ? null : Number(filters.minScore);
     const deadline = filters.deadline ? new Date(filters.deadline).toISOString() : null;
+    const deadlineAfter = filters.deadlineAfter || null;
     void request(() =>
       desktopApi.opportunities({
         page,
@@ -210,6 +212,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
         minScore: min,
         currency: filters.currency || null,
         deadline,
+        ...(deadlineAfter ? { deadlineAfter } : {}),
       }),
     )
       .then(value => {
@@ -259,15 +262,31 @@ export function OpportunityPage({ owner, radars, request }: Props) {
 
   const toggleDeadlinePill = (days: 7 | 30) => {
     if (deadlinePreset === days) {
-      applyQuickFilter({ ...filters, deadline: '' }, null);
+      applyQuickFilter({ ...filters, deadline: '', deadlineAfter: '' }, null);
     } else {
-      applyQuickFilter({ ...filters, deadline: toDatetimeLocalValue(days) }, days);
+      const now = new Date();
+      applyQuickFilter(
+        {
+          ...filters,
+          status: 'active',
+          deadline: toDatetimeLocalValue(days, now),
+          deadlineAfter: now.toISOString(),
+        },
+        days,
+      );
     }
   };
 
   const toggleActiveOnly = () => {
     const nextStatus = filters.status === 'active' ? '' : 'active';
-    applyQuickFilter({ ...filters, status: nextStatus }, deadlinePreset);
+    applyQuickFilter(
+      {
+        ...filters,
+        status: nextStatus,
+        ...(nextStatus === '' && deadlinePreset !== null ? { deadline: '', deadlineAfter: '' } : {}),
+      },
+      nextStatus === '' ? null : deadlinePreset,
+    );
   };
 
   const apply = (event: React.FormEvent) => {
@@ -285,8 +304,9 @@ export function OpportunityPage({ owner, radars, request }: Props) {
       setError(t('截止日期无效。', 'Deadline is invalid.'));
       return;
     }
+    const nextFilters = draft.deadline ? draft : { ...draft, deadlineAfter: '' };
     setPage(1);
-    setFilters(draft);
+    setFilters(nextFilters);
   };
 
   const open = async (id: string) => {
@@ -499,7 +519,10 @@ export function OpportunityPage({ owner, radars, request }: Props) {
   }
 
   const hasQuickActive =
-    filters.recommendation !== '' || filters.deadline !== '' || filters.status !== '';
+    filters.recommendation !== '' ||
+    filters.deadline !== '' ||
+    filters.deadlineAfter !== '' ||
+    filters.status !== '';
 
   return (
     <section className="product-page" aria-labelledby="opp-heading">
@@ -516,7 +539,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
           type="button"
           className={`opp-pill${!hasQuickActive ? ' active' : ''}`}
           aria-pressed={!hasQuickActive}
-          onClick={() => applyQuickFilter({ ...filters, status: '', recommendation: '', deadline: '' }, null)}
+          onClick={() => applyQuickFilter({ ...filters, status: '', recommendation: '', deadline: '', deadlineAfter: '' }, null)}
         >
           {t('全部机会', 'All opportunities')}
         </button>
@@ -624,7 +647,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
             value={draft.deadline}
             onChange={e => {
               setDeadlinePreset(null);
-              setDraft(v => ({ ...v, deadline: e.target.value }));
+              setDraft(v => ({ ...v, deadline: e.target.value, deadlineAfter: '' }));
             }}
           />
         </label>

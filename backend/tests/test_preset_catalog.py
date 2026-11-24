@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -21,7 +22,14 @@ from app.domains.preset_catalog import (
     validate_radar_preset,
     validate_source_preset,
 )
-from app.schemas.resources import RadarCreate, SourceCreate
+from app.models.entities import DiscoveryMode
+from app.schemas.resources import AcquisitionProfileV1, RadarCreate, SourceCreate
+from app.services.discovery_policy import (
+    MIN_SCORE_DEFAULT,
+    path_allowed,
+    scope_allows,
+    score_link,
+)
 from app.services.url_normalization import normalize_source_url
 
 PRESET_CATALOG_PATH = Path(__file__).resolve().parents[1] / "app" / "domains" / "preset_catalog.py"
@@ -91,6 +99,25 @@ def test_presets_are_compatible_with_backend_create_schemas(lang: str) -> None:
         assert created.url == source.url
         assert created.poll_interval_minutes >= 15
         assert created.source_family.value == source.source_family
+        assert created.discovery_mode.value == source.discovery_mode
+        assert created.acquisition_profile is not None
+        profile = AcquisitionProfileV1.model_validate(payload["acquisition_profile"])
+        if source.source_type == "rss":
+            assert created.discovery_mode == DiscoveryMode.SINGLE_PAGE
+            assert profile.content_profile.value == "feed"
+            assert profile.resource_budget.max_depth == 0
+            assert profile.resource_budget.max_pages == 1
+            assert profile.site_policy.allow_paths == []
+        else:
+            assert created.discovery_mode in {DiscoveryMode.SAME_PATH, DiscoveryMode.SAME_DOMAIN}
+            assert profile.content_profile.value == "listing"
+            assert profile.resource_budget.max_depth == 1
+            assert profile.resource_budget.max_pages == 25
+            assert profile.resource_budget.max_requests == 40
+            assert profile.resource_budget.max_total_bytes == 20_971_520
+            assert "application/pdf" in profile.site_policy.allowed_content_types
+            assert "text/html" in profile.site_policy.allowed_content_types
+            assert profile.site_policy.allow_paths == list(source.allow_paths)
 
     for radar in RADAR_PRESETS:
         payload = radar.to_radar_payload(lang)  # type: ignore[arg-type]
@@ -98,6 +125,108 @@ def test_presets_are_compatible_with_backend_create_schemas(lang: str) -> None:
         assert created_radar.radar_type.value == radar.radar_type
         assert 0 <= created_radar.notification_threshold <= 100
         assert created_radar.keywords
+
+
+def test_url_portal_presets_enable_bounded_detail_and_pdf_discovery() -> None:
+    rss_presets = [p for p in SOURCE_PRESETS if p.source_type == "rss"]
+    url_presets = [p for p in SOURCE_PRESETS if p.source_type == "url"]
+    assert len(rss_presets) == 4
+    assert len(url_presets) == 10
+    assert all(p.discovery_mode == "single_page" and not p.allow_paths for p in rss_presets)
+
+    sample_targets: dict[str, tuple[str, str, str]] = {
+        "us-sam-gov-opportunities": (
+            "https://sam.gov/opp/abc12345/view",
+            "https://sam.gov/opp/abc12345/rfp-solicitation.pdf",
+            "https://sam.gov/about/help",
+        ),
+        "eu-ted-tenders": (
+            "https://ted.europa.eu/en/notice/-/detail/123456-2026",
+            "https://ted.europa.eu/en/notice/123456-2026/pdf",
+            "https://ted.europa.eu/en/about-ted",
+        ),
+        "eu-funding-tenders": (
+            "https://ec.europa.eu/info/funding-tenders/opportunities/portal/screen/opportunities/topic-details/HORIZON-CL4",
+            "https://ec.europa.eu/info/funding-tenders/opportunities/docs/2021-2027/horizon/wp-call/2026/call.pdf",
+            "https://ec.europa.eu/info/law/better-regulation",
+        ),
+        "un-ungm-notices": (
+            "https://www.ungm.org/Public/Notice/245678",
+            "https://www.ungm.org/Public/Notice/DownloadDocument/245678.pdf",
+            "https://www.ungm.org/Account/Login",
+        ),
+        "global-worldbank-procurement": (
+            "https://projects.worldbank.org/en/projects-operations/procurement-detail/OP0023456",
+            "https://projects.worldbank.org/en/projects-operations/procurement/notice-2026.pdf",
+            "https://projects.worldbank.org/en/about/careers",
+        ),
+        "cn-gov-policy-library": (
+            "https://www.gov.cn/zhengce/content/202604/content_7001234.htm",
+            "https://www.gov.cn/zhengce/zhengceku/202604/P020260401.pdf",
+            "https://www.gov.cn/lianbo/202604/news.htm",
+        ),
+        "cn-miit-policy": (
+            "https://www.miit.gov.cn/zwgk/zcwj/wjfb/tz/art/2026/art_123.html",
+            "https://www.miit.gov.cn/jgsj/kjs/wjfb/2026/guide.pdf",
+            "https://www.miit.gov.cn/gywm/index.html",
+        ),
+        "cn-nsfc-grants": (
+            "https://www.nsfc.gov.cn/publish/portal0/tab434/info98765.htm",
+            "https://www.nsfc.gov.cn/publish/portal0/tab434/attachment.pdf",
+            "https://www.nsfc.gov.cn/english/site_1/index.html",
+        ),
+        "cn-ccgp-tenders": (
+            "https://www.ccgp.gov.cn/cggg/zygg/gkzb/202604/t20260410_12345.htm",
+            "https://www.ccgp.gov.cn/cggg/zygg/gkzb/202604/tender_spec.pdf",
+            "https://www.ccgp.gov.cn/zcfg/mof/index.htm",
+        ),
+        "cn-gd-provincial-policy": (
+            "https://www.gd.gov.cn/zwgk/wjk/qbwj/yf/content/post_4400123.html",
+            "https://www.gd.gov.cn/zwgk/wjk/qbwj/yf/attach/policy.pdf",
+            "https://www.gd.gov.cn/gdywdt/index.html",
+        ),
+    }
+    assert set(sample_targets) == {p.preset_id for p in url_presets}
+
+    for preset in url_presets:
+        detail_url, pdf_url, out_of_scope_url = sample_targets[preset.preset_id]
+        mode = DiscoveryMode(preset.discovery_mode)
+        for in_scope_url, anchor in ((detail_url, "Official Notice Detail"), (pdf_url, "")):
+            assert scope_allows(
+                seed_url=preset.url,
+                target_url=in_scope_url,
+                scope=mode,
+                approved_domains=frozenset(),
+            ), f"{preset.preset_id} scope blocked {in_scope_url}"
+            assert path_allowed(
+                urlsplit(in_scope_url).path, allow_paths=preset.allow_paths, deny_paths=()
+            ), f"{preset.preset_id} allow_paths blocked {in_scope_url}"
+            link_score = score_link(
+                seed_url=preset.url,
+                target_url=in_scope_url,
+                anchor_text=anchor,
+                depth=1,
+                allow_paths=preset.allow_paths,
+                query="",
+            )
+            assert link_score >= MIN_SCORE_DEFAULT, f"{preset.preset_id} low score {link_score}"
+        # Unrelated section on same host must be blocked by allow_paths or scope.
+        out_allowed = scope_allows(
+            seed_url=preset.url,
+            target_url=out_of_scope_url,
+            scope=mode,
+            approved_domains=frozenset(),
+        ) and path_allowed(
+            urlsplit(out_of_scope_url).path, allow_paths=preset.allow_paths, deny_paths=()
+        )
+        assert not out_allowed, f"{preset.preset_id} unexpectedly allowed {out_of_scope_url}"
+        # Foreign domain must always be denied.
+        assert not scope_allows(
+            seed_url=preset.url,
+            target_url="https://evil.example.org/zhengce/notice.pdf",
+            scope=mode,
+            approved_domains=frozenset(),
+        )
 
 
 def test_localization_helpers_and_keyword_deduplication() -> None:
@@ -203,18 +332,32 @@ def test_validate_preset_url_accepts_public_https(good_url: str) -> None:
 
 def test_validate_source_and_radar_preset_reject_invalid_fields() -> None:
     base_source: SourcePreset = SOURCE_PRESETS[0]
+    url_source = get_source_preset("cn-gov-policy-library")
+    assert url_source is not None
     with pytest.raises(ValueError, match="preset_id"):
         validate_source_preset(replace(base_source, preset_id="   "))
     with pytest.raises(ValueError, match="bilingual names"):
         validate_source_preset(replace(base_source, name_en="x" * 161))
     with pytest.raises(ValueError, match="bilingual descriptions"):
         validate_source_preset(replace(base_source, description_zh=" "))
-    with pytest.raises(ValueError, match="unsupported"):
+    with pytest.raises(ValueError, match="invalid"):
         validate_source_preset(replace(base_source, source_family="finance"))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="poll_interval_minutes"):
         validate_source_preset(replace(base_source, poll_interval_minutes=14))
     with pytest.raises(ValueError, match="keywords"):
         validate_source_preset(replace(base_source, keywords_zh=()))
+    with pytest.raises(ValueError, match="single_page"):
+        validate_source_preset(replace(base_source, discovery_mode="same_path"))
+    with pytest.raises(ValueError, match="bounded"):
+        validate_source_preset(replace(url_source, discovery_mode="single_page"))
+    with pytest.raises(ValueError, match="explicit allow_paths"):
+        validate_source_preset(replace(url_source, allow_paths=()))
+    with pytest.raises(ValueError, match="invalid allow_paths"):
+        validate_source_preset(replace(url_source, allow_paths=("zhengce/",)))
+    with pytest.raises(ValueError, match="invalid allow_paths"):
+        validate_source_preset(replace(url_source, allow_paths=("/zhengce/*",)))
+    with pytest.raises(ValueError, match="seed URL path"):
+        validate_source_preset(replace(url_source, allow_paths=("/other/",)))
 
     base_radar: RadarPreset = RADAR_PRESETS[0]
     known = frozenset(p.preset_id for p in SOURCE_PRESETS)

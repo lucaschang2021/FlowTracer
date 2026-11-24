@@ -5458,6 +5458,23 @@
           },
           {
             "in": "query",
+            "name": "deadline_after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Deadline After"
+            }
+          },
+          {
+            "in": "query",
             "name": "deadline",
             "required": false,
             "schema": {

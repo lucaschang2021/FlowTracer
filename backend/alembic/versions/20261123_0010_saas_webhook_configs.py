@@ -37,6 +37,9 @@ def upgrade() -> None:
         ),
         sa.Column("last_sent_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_error_code", sa.String(80), nullable=True),
+        sa.Column("last_alert_cursor_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("last_alert_cursor_id", sa.UUID(), nullable=True),
+        sa.Column("last_digest_sent_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),

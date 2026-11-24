@@ -122,6 +122,94 @@ class TestPdfTextExtraction:
         assert "政策补" in result.text
         assert "AB" in result.text
 
+    def test_multi_font_same_page_isolates_tounicode_cmaps_for_colliding_glyph_codes(self) -> None:
+        # P2-3: /F1 maps <01> -> "A" and /F2 maps <01> -> "B" on the same page; must decode "AB".
+        cmap_f1 = zlib.compress(b"beginbfchar\n<01> <0041>\nendbfchar\n")
+        cmap_f2 = zlib.compress(b"beginbfchar\n<01> <0042>\nendbfchar\n")
+        page_content = zlib.compress(b"BT /F1 12 Tf <01> Tj /F2 12 Tf <01> Tj ET")
+        pdf = b"".join(
+            [
+                b"%PDF-1.4\n",
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 8 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >>\nendobj\n",
+                b"5 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 7 0 R >>\nendobj\n",
+                f"6 0 obj\n<< /Filter /FlateDecode /Length {len(cmap_f1)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + cmap_f1
+                + b"\nendstream\nendobj\n",
+                f"7 0 obj\n<< /Filter /FlateDecode /Length {len(cmap_f2)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + cmap_f2
+                + b"\nendstream\nendobj\n",
+                f"8 0 obj\n<< /Filter /FlateDecode /Length {len(page_content)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + page_content
+                + b"\nendstream\nendobj\n",
+                b"trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+            ]
+        )
+        result = extract_pdf_text(pdf)
+        assert result.text == "AB"
+
+    def test_multi_font_indirect_resources_unmapped_ascii_font_and_per_page_isolation(
+        self,
+    ) -> None:
+        # Page 1: indirect /Resources -> indirect /Font with /F1 (<41>->"政"), /F2 (no ToUnicode).
+        # Page 2: reuses font name /F1 with a DIFFERENT ToUnicode (<41>->"策"), plus q/Q & TJ array.
+        cmap_p1 = zlib.compress(b"beginbfchar\n<41> <653F>\nendbfchar\n")
+        cmap_p2 = zlib.compress(b"beginbfchar\n<41> <7B56>\nendbfchar\n")
+        content_p1 = zlib.compress(b"BT /F1 12 Tf [<41>] TJ /F2 12 Tf (AB) Tj ET")
+        content_p2 = zlib.compress(b"BT /F1 12 Tf q /F2 12 Tf (OK) Tj Q <41> Tj ET")
+        pdf = b"".join(
+            [
+                b"%PDF-1.4\n",
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R "
+                b"/Resources 5 0 R /Contents 11 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /Font << /F1 << /Type /Font /ToUnicode 10 0 R >> "
+                b"/F2 << /Type /Font /Subtype /Type1 >> >> >> /Contents 12 0 R >>\nendobj\n",
+                b"5 0 obj\n<< /Font 6 0 R >>\nendobj\n",
+                b"6 0 obj\n<< /F1 7 0 R /F2 8 0 R >>\nendobj\n",
+                b"7 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 9 0 R >>\nendobj\n",
+                b"8 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                f"9 0 obj\n<< /Filter /FlateDecode /Length {len(cmap_p1)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + cmap_p1
+                + b"\nendstream\nendobj\n",
+                f"10 0 obj\n<< /Filter /FlateDecode /Length {len(cmap_p2)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + cmap_p2
+                + b"\nendstream\nendobj\n",
+                f"11 0 obj\n<< /Filter /FlateDecode /Length {len(content_p1)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + content_p1
+                + b"\nendstream\nendobj\n",
+                f"12 0 obj\n<< /Filter /FlateDecode /Length {len(content_p2)} >>\nstream\n".encode(
+                    "ascii"
+                )
+                + content_p2
+                + b"\nendstream\nendobj\n",
+                # Cyclic font ref objects must never hang resolution.
+                b"20 0 obj\n21 0 R\nendobj\n",
+                b"21 0 obj\n20 0 R\nendobj\n",
+                b"trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+            ]
+        )
+        result = extract_pdf_text(pdf)
+        assert result.page_count == 2
+        assert result.text == "政AB\nOK策"
+
 
 class TestPdfSecurityBoundsAndFailClosed:
     def test_rejects_oversized_input_over_5_mib(self) -> None:
@@ -269,3 +357,30 @@ class TestPdfAcquisitionPipelineIntegration:
         )
         parsed = parse_html(resp, "https://grants.example.gov/nofo.pdf")
         assert parsed.candidates[0].title == "Federal AI Research Grant NOFO"
+
+    def test_default_url_source_site_policy_allows_pdf_and_explicit_narrowing_blocks_pdf(
+        self,
+    ) -> None:
+        # P2-2: Default AcquisitionProfileV1 allows application/pdf via effective_site_policy.
+        default_site = effective_site_policy(
+            AcquisitionProfileV1(),
+            "https://gov.example.cn/notices/2026-tender.pdf",
+            OperatorSitePolicy(),
+        )
+        assert "application/pdf" in default_site.allowed_content_types
+        default_site.validate_content_type("application/pdf")
+        default_site.validate_content_type("application/pdf; charset=binary")
+
+        # Explicit source-level narrowing to text/html still blocks application/pdf fail-closed.
+        narrowed_profile = AcquisitionProfileV1.model_validate(
+            {"site_policy": {"allowed_content_types": ["text/html"]}}
+        )
+        narrowed_site = effective_site_policy(
+            narrowed_profile,
+            "https://gov.example.cn/notices/2026-tender.pdf",
+            OperatorSitePolicy(),
+        )
+        assert "application/pdf" not in narrowed_site.allowed_content_types
+        with pytest.raises(CollectionError) as raised:
+            narrowed_site.validate_content_type("application/pdf")
+        assert raised.value.code == "site_policy_denied"

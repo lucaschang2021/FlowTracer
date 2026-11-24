@@ -1055,6 +1055,7 @@ class TestBackwardCompatibilityAndPurity:
             "backend/app/services/opportunity_evaluation.py",
             "backend/app/services/opportunity_ingest.py",
             "backend/app/services/opportunity_facts.py",
+            "backend/app/services/acquisition_policy.py",
             "backend/app/services/pdf_parser.py",
             "backend/app/services/acquisition_parsers.py",
             "backend/app/providers/opportunity.py",
@@ -1365,3 +1366,857 @@ class TestWave2IngestFactsAndProviderHardening:
             raw = json.dumps(body)
             assert "top-secret-token" not in raw
             assert "authorization" not in raw.casefold()
+
+
+class TestWave4Remediation:
+    def test_p1_5_deadline_timezone_offsets_and_utc_expiry_consistency(self) -> None:
+        from app.services.opportunity_facts import extract_bilingual_deadline
+
+        # Exact P1-5 controller reproduction: +08:00 must shift 17:00 -> 09:00Z, never 17:00Z.
+        dl_cn_iso = extract_bilingual_deadline("Deadline: 2026-12-31T17:00:00+08:00")
+        assert dl_cn_iso == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert extract_bilingual_deadline("截止时间\uff1a2026-12-31T17:00:00+08:00") == datetime(
+            2026, 12, 31, 9, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("截止时间: 2026年12月31日 17时00分+08:00") == datetime(
+            2026, 12, 31, 9, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("请于2026年12月31日17:00+08:00前提交") == datetime(
+            2026, 12, 31, 9, 0, 0, tzinfo=UTC
+        )
+
+        # Negative offsets (-05:00 -> +5h UTC), compact offsets, UTC+8 / GMT-5, Z, and rollover.
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T17:00:00-05:00") == datetime(
+            2026, 12, 31, 22, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T21:00:00-05:00") == datetime(
+            2027, 1, 1, 2, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: 2026-01-01T02:00:00+08:00") == datetime(
+            2025, 12, 31, 18, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Closing Date: 2026-12-31T17:00:00+0800") == datetime(
+            2026, 12, 31, 9, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Closing Date: 2026-12-31 17:00-0400") == datetime(
+            2026, 12, 31, 21, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: 2026-12-31 17:00 UTC+8") == datetime(
+            2026, 12, 31, 9, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: 2026-12-31 17:00 GMT-5") == datetime(
+            2026, 12, 31, 22, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T17:00:00Z") == datetime(
+            2026, 12, 31, 17, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Deadline: Dec 31, 2026 17:00 GMT-5") == datetime(
+            2026, 12, 31, 22, 0, 0, tzinfo=UTC
+        )
+        assert extract_bilingual_deadline("Closing Date: 31 Dec 2026 17:00 UTC+8") == datetime(
+            2026, 12, 31, 9, 0, 0, tzinfo=UTC
+        )
+        # Out-of-range offset must fail closed rather than silently dropping timezone.
+        assert extract_bilingual_deadline("Deadline: 2026-12-31T17:00:00+25:00") is None
+
+        # Expiry filter consistency against UTC `now`: at 10:00Z (past 09:00Z / 17:00+08:00)
+        # the notice is expired; at 08:59Z it is still active.
+        facts = PolicyTenderGrantFacts(
+            title="AI Research Grant",
+            description="Open grant call for universities and SMEs.",
+            source_url="https://grants.example.gov/ai-2026",
+            deadline=dl_cn_iso,
+        )
+        expired_out = policy_hard_filter(facts, now=datetime(2026, 12, 31, 10, 0, 0, tzinfo=UTC))
+        assert not expired_out.passed
+        assert expired_out.disqualifiers == ("deadline_expired",)
+        active_out = policy_hard_filter(facts, now=datetime(2026, 12, 31, 8, 59, 0, tzinfo=UTC))
+        assert active_out.passed
+
+    def test_p2_4_english_and_chinese_budget_range_multipliers(self) -> None:
+        from app.services.opportunity_facts import extract_bilingual_budget
+
+        assert extract_bilingual_budget("Grant award USD 2-5 million") == (
+            Decimal("2000000.00"),
+            Decimal("5000000.00"),
+            "USD",
+        )
+        assert extract_bilingual_budget("Funding range $2\u20135M for AI labs") == (
+            Decimal("2000000.00"),
+            Decimal("5000000.00"),
+            "USD",
+        )
+        assert extract_bilingual_budget("Budget EUR 1.5 - 3 million") == (
+            Decimal("1500000.00"),
+            Decimal("3000000.00"),
+            "EUR",
+        )
+        assert extract_bilingual_budget("Contract USD 50-100k") == (
+            Decimal("50000.00"),
+            Decimal("100000.00"),
+            "USD",
+        )
+        assert extract_bilingual_budget("资助额度 100-500万元") == (
+            Decimal("1000000.00"),
+            Decimal("5000000.00"),
+            "CNY",
+        )
+        # Distinct per-bound multipliers remain intact.
+        assert extract_bilingual_budget("Award USD 500k - 2M") == (
+            Decimal("500000.00"),
+            Decimal("2000000.00"),
+            "USD",
+        )
+        # Already-expanded lower bound must NOT be double-scaled by upper unit.
+        assert extract_bilingual_budget("Award USD 500,000 - 2 million") == (
+            Decimal("500000.00"),
+            Decimal("2000000.00"),
+            "USD",
+        )
+
+    def test_p1_2b_profile_selection_and_academic_ingest_gating(self) -> None:
+        from app.services.opportunity_ingest import profile_version_for_source
+
+        uid, sid = uuid4(), uuid4()
+        base_item = OpportunityItem(
+            id=uuid4(),
+            user_id=uid,
+            source_id=sid,
+            artifact_id=uuid4(),
+            snapshot_id=uuid4(),
+            profile_version=PROFILE_VERSION,
+            title="Notice",
+            description="Details",
+            source_url="https://example.gov/n",
+            skills=[],
+            client_metadata={},
+            status="active",
+        )
+        opp_radar = Radar(
+            id=uuid4(),
+            user_id=uid,
+            name="Procurement",
+            goal="Track federal grants",
+            radar_type=RadarType.OPPORTUNITY,
+            categories=[],
+            keywords=["grant"],
+            status=ResourceStatus.ACTIVE,
+            notification_threshold=75,
+        )
+        acad_radar = Radar(
+            id=uuid4(),
+            user_id=uid,
+            name="Research Grants",
+            goal="Track NSFC & NIH grants",
+            radar_type=RadarType.ACADEMIC,
+            categories=[],
+            keywords=["NSFC"],
+            status=ResourceStatus.ACTIVE,
+            notification_threshold=75,
+        )
+        grants_by_flag = Source(
+            id=sid,
+            user_id=uid,
+            name="Grants.gov",
+            source_type=SourceType.RSS,
+            url="https://www.grants.gov/rss/GG_NewOppByAgency.xml",
+            normalized_url="https://www.grants.gov/rss/GG_NewOppByAgency.xml",
+            source_family=SourceFamily.OPPORTUNITY,
+            config={"policy_profile_enabled": True},
+        )
+        academic_src = Source(
+            id=sid,
+            user_id=uid,
+            name="NSFC",
+            source_type=SourceType.URL,
+            url="https://www.nsfc.gov.cn/publish/portal0/tab434/",
+            normalized_url="https://www.nsfc.gov.cn/publish/portal0/tab434/",
+            source_family=SourceFamily.ACADEMIC,
+            config={"opportunity_profile": POLICY_PROFILE_VERSION, "policy_profile_enabled": True},
+        )
+        academic_no_cfg = Source(
+            id=sid,
+            user_id=uid,
+            name="Plain Academic",
+            source_type=SourceType.URL,
+            url="https://academic.example.edu/calls",
+            normalized_url="https://academic.example.edu/calls",
+            source_family=SourceFamily.ACADEMIC,
+            config={},
+        )
+        policy_no_cfg = Source(
+            id=sid,
+            user_id=uid,
+            name="Policy Portal",
+            source_type=SourceType.URL,
+            url="https://www.gov.cn/zhengce/zuixin/",
+            normalized_url="https://www.gov.cn/zhengce/zuixin/",
+            source_family=SourceFamily.POLICY,
+            config={},
+        )
+        legacy_opp = Source(
+            id=sid,
+            user_id=uid,
+            name="Freelance",
+            source_type=SourceType.URL,
+            url="https://jobs.example.com",
+            normalized_url="https://jobs.example.com",
+            source_family=SourceFamily.OPPORTUNITY,
+            config={},
+        )
+
+        assert profile_version_for_source(grants_by_flag) == POLICY_PROFILE_VERSION
+        assert profile_version_for_source(academic_src) == POLICY_PROFILE_VERSION
+        assert profile_version_for_source(policy_no_cfg) == POLICY_PROFILE_VERSION
+        assert profile_version_for_source(legacy_opp) == PROFILE_VERSION
+
+        assert select_evaluation_profile(base_item, opp_radar, grants_by_flag)[0] == (
+            POLICY_PROFILE_VERSION
+        )
+        assert select_evaluation_profile(base_item, acad_radar, academic_src)[0] == (
+            POLICY_PROFILE_VERSION
+        )
+        assert select_evaluation_profile(base_item, acad_radar, academic_no_cfg)[0] == (
+            POLICY_PROFILE_VERSION
+        )
+        assert select_evaluation_profile(base_item, opp_radar, policy_no_cfg)[0] == (
+            POLICY_PROFILE_VERSION
+        )
+        assert select_evaluation_profile(base_item, opp_radar, legacy_opp)[0] == PROFILE_VERSION
+
+    @pytest.mark.asyncio
+    async def test_p1_2b_real_orm_sqlite_fk_enforced_e2e_grants_gov_and_academic_research(
+        self,
+    ) -> None:
+        from sqlalchemy import (
+            CheckConstraint,
+            Column,
+            ForeignKeyConstraint,
+            MetaData,
+            Table,
+            create_engine,
+            event,
+            select,
+            text,
+        )
+        from sqlalchemy.dialects.postgresql import JSONB
+        from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+        from sqlalchemy.dialects.postgresql.dml import Insert as PgInsert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+        from sqlalchemy.exc import IntegrityError
+        from sqlalchemy.ext.compiler import compiles
+        from sqlalchemy.orm import Session
+
+        from app.models.entities import (
+            AIUsageRecord,
+            CollectionRun,
+            CollectionRunStatus,
+            CollectionTriggerType,
+            RadarSource,
+            User,
+        )
+        from app.models.evidence import AcquisitionSnapshot, SourceArtifact
+        from app.models.notification import Notification
+        from app.models.opportunity import OpportunityActionPayload, OpportunityScore
+        from app.services.acquisition_types import RawCandidate
+        from app.services.change_tracking import EvidenceResult, EvidenceWrite
+        from app.services.opportunity_evaluation import (
+            _claim_target,
+            _pending_pairs,
+            dispatch_pending_opportunities,
+        )
+        from app.services.opportunity_ingest import record_opportunity_items
+
+        @compiles(JSONB, "sqlite")
+        def _compile_jsonb_sqlite(_element: Any, _compiler: Any, **_kw: Any) -> str:
+            return "JSON"
+
+        @compiles(PG_UUID, "sqlite")
+        def _compile_uuid_sqlite(_element: Any, _compiler: Any, **_kw: Any) -> str:
+            return "CHAR(32)"
+
+        def _sqlite_jsonb_typeof(val: Any) -> str | None:
+            if val is None:
+                return None
+            parsed = json.loads(val) if isinstance(val, str) else val
+            if isinstance(parsed, dict):
+                return "object"
+            if isinstance(parsed, list):
+                return "array"
+            return "string"
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+
+        @event.listens_for(engine, "connect")
+        def _on_connect(dbapi_conn: Any, _rec: Any) -> None:
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+            dbapi_conn.create_function("now", 0, lambda: NOW.isoformat())
+            dbapi_conn.create_function("jsonb_typeof", 1, _sqlite_jsonb_typeof)
+            dbapi_conn.create_function("pg_column_size", 1, lambda v: len(str(v).encode("utf-8")))
+
+        # Clone the exact ORM tables into a local SQLite MetaData (never mutating Base.metadata)
+        # while preserving every column, PK, FK, UniqueConstraint, and SQLite-compatible CHECK.
+        from app.db.base import Base
+
+        table_names = (
+            "users",
+            "radars",
+            "sources",
+            "radar_sources",
+            "collection_runs",
+            "source_artifacts",
+            "acquisition_snapshots",
+            "analyses",
+            "opportunities",
+            "opportunity_scores",
+            "opportunity_action_payloads",
+            "notifications",
+            "ai_usage_records",
+        )
+        sqlite_meta = MetaData()
+        for tname in table_names:
+            orig = Base.metadata.tables[tname]
+            cols = []
+            for col in orig.columns:
+                sd = col.server_default
+                if sd is not None and hasattr(sd, "arg"):
+                    raw_sd = str(sd.arg)
+                    if "::jsonb" in raw_sd:
+                        sd = text(raw_sd.replace("::jsonb", ""))
+                    elif raw_sd == "now()":
+                        sd = text("CURRENT_TIMESTAMP")
+                cols.append(
+                    Column(
+                        col.name,
+                        col.type,
+                        primary_key=col.primary_key,
+                        nullable=col.nullable,
+                        default=col.default,
+                        server_default=sd,
+                    )
+                )
+            items: list[Any] = [*cols]
+            for fk in orig.foreign_key_constraints:
+                ref_cols = [f"{el.column.table.name}.{el.column.name}" for el in fk.elements]
+                if all(r.split(".")[0] in table_names for r in ref_cols):
+                    items.append(
+                        ForeignKeyConstraint(
+                            [el.parent.name for el in fk.elements],
+                            ref_cols,
+                            name=fk.name,
+                            ondelete=fk.ondelete,
+                        )
+                    )
+            for con in orig.constraints:
+                if isinstance(con, CheckConstraint) and "~" not in str(con.sqltext):
+                    items.append(CheckConstraint(str(con.sqltext), name=con.name))
+                elif hasattr(con, "columns") and con.__class__.__name__ == "UniqueConstraint":
+                    from sqlalchemy import UniqueConstraint
+
+                    items.append(UniqueConstraint(*[c.name for c in con.columns], name=con.name))
+            Table(tname, sqlite_meta, *items)
+        sqlite_meta.create_all(engine)
+
+        def _attach_utc(_session: Any, obj: Any) -> None:
+            for col in obj.__table__.columns:
+                val = getattr(obj, col.name, None)
+                if isinstance(val, datetime) and val.tzinfo is None:
+                    setattr(obj, col.name, val.replace(tzinfo=UTC))
+
+        class _AsyncSqliteSession:
+            def __init__(self) -> None:
+                self._sync = Session(engine, expire_on_commit=False)
+                event.listen(self._sync, "loaded_as_persistent", _attach_utc)
+
+            async def __aenter__(self) -> _AsyncSqliteSession:
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                self._sync.close()
+
+            def add(self, obj: Any) -> None:
+                self._sync.add(obj)
+
+            async def flush(self) -> None:
+                self._sync.flush()
+
+            async def commit(self) -> None:
+                self._sync.commit()
+
+            async def rollback(self) -> None:
+                self._sync.rollback()
+
+            async def get(self, model: type[Any], ident: Any) -> Any:
+                return self._sync.get(model, ident)
+
+            async def scalar(self, stmt: Any) -> Any:
+                return self._sync.scalar(stmt)
+
+            async def execute(self, stmt: Any) -> Any:
+                if isinstance(stmt, PgInsert):
+                    raw_vals = {
+                        (k.name if hasattr(k, "name") else str(k)): getattr(v, "value", v)
+                        for k, v in (stmt._values or {}).items()
+                    }
+                    sq_stmt = sqlite_insert(stmt.table).values(**raw_vals).on_conflict_do_nothing()
+                    return self._sync.execute(sq_stmt)
+                return self._sync.execute(stmt)
+
+        factory = _AsyncSqliteSession
+
+        # Verify PRAGMA foreign_keys=ON is genuinely enforced on this SQLite engine.
+        with Session(engine) as check_sess:
+            assert check_sess.scalar(text("PRAGMA foreign_keys")) == 1
+            check_sess.add(RadarSource(radar_id=uuid4(), source_id=uuid4()))
+            with pytest.raises(IntegrityError):
+                check_sess.flush()
+            check_sess.rollback()
+
+        uid = uuid4()
+        grants_radar_id, academic_radar_id, legacy_radar_id = uuid4(), uuid4(), uuid4()
+        grants_src_id, nsfc_src_id, legacy_src_id, plain_acad_src_id = (
+            uuid4(),
+            uuid4(),
+            uuid4(),
+            uuid4(),
+        )
+        run_id = uuid4()
+        grants_art_id, grants_snap_id = uuid4(), uuid4()
+        nsfc_art_id, nsfc_snap_id = uuid4(), uuid4()
+        legacy_art_id, legacy_snap_id = uuid4(), uuid4()
+        plain_art_id, plain_snap_id = uuid4(), uuid4()
+
+        # Seed real ORM entities in FK order (User -> Radars/Sources -> Bindings -> Snapshots).
+        async with factory() as sess:
+            sess.add(
+                User(
+                    id=uid,
+                    email="e2e@flowtracer.test",
+                    password_hash=hashlib.sha256(b"e2e-test-placeholder").hexdigest(),
+                    display_name="E2E Tester",
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            await sess.flush()
+            sess.add(
+                Radar(
+                    id=grants_radar_id,
+                    user_id=uid,
+                    name="US Federal Grants & Procurement Radar",
+                    goal="Track Grants.gov NOFOs and federal RFPs",
+                    radar_type=RadarType.OPPORTUNITY,
+                    categories=["federal_grant", "contract_tender"],
+                    keywords=["federal grant", "NOFO"],
+                    status=ResourceStatus.ACTIVE,
+                    notification_threshold=75,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            sess.add(
+                Radar(
+                    id=academic_radar_id,
+                    user_id=uid,
+                    name="Global Research & Academic Grant Radar",
+                    goal="Track NSFC, NIH, NSF research funding calls",
+                    radar_type=RadarType.ACADEMIC,
+                    categories=["academic_grant", "rd_funding"],
+                    keywords=["NSFC", "research grant"],
+                    status=ResourceStatus.ACTIVE,
+                    notification_threshold=75,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            sess.add(
+                Radar(
+                    id=legacy_radar_id,
+                    user_id=uid,
+                    name="Freelance Gigs",
+                    goal="Small one-off freelance tasks",
+                    radar_type=RadarType.OPPORTUNITY,
+                    categories=[],
+                    keywords=["react"],
+                    status=ResourceStatus.ACTIVE,
+                    notification_threshold=75,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            grants_source = Source(
+                id=grants_src_id,
+                user_id=uid,
+                name="Grants.gov Federal Funding (RSS)",
+                source_type=SourceType.RSS,
+                url="https://www.grants.gov/rss/GG_NewOppByAgency.xml",
+                normalized_url="https://www.grants.gov/rss/GG_NewOppByAgency.xml",
+                source_family=SourceFamily.OPPORTUNITY,
+                config={
+                    "opportunity_profile": POLICY_PROFILE_VERSION,
+                    "policy_profile_enabled": True,
+                },
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            nsfc_source = Source(
+                id=nsfc_src_id,
+                user_id=uid,
+                name="NSFC National Research Grant Calls",
+                source_type=SourceType.URL,
+                url="https://www.nsfc.gov.cn/publish/portal0/tab434/",
+                normalized_url="https://www.nsfc.gov.cn/publish/portal0/tab434/",
+                source_family=SourceFamily.ACADEMIC,
+                config={
+                    "opportunity_profile": POLICY_PROFILE_VERSION,
+                    "policy_profile_enabled": True,
+                },
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            legacy_source = Source(
+                id=legacy_src_id,
+                user_id=uid,
+                name="Legacy Freelance Board",
+                source_type=SourceType.URL,
+                url="https://jobs.example.com/gigs",
+                normalized_url="https://jobs.example.com/gigs",
+                source_family=SourceFamily.OPPORTUNITY,
+                config={},
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            plain_acad_source = Source(
+                id=plain_acad_src_id,
+                user_id=uid,
+                name="Plain arXiv Papers",
+                source_type=SourceType.RSS,
+                url="https://arxiv.example.org/rss/cs.AI",
+                normalized_url="https://arxiv.example.org/rss/cs.AI",
+                source_family=SourceFamily.ACADEMIC,
+                config={},
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            for src in (grants_source, nsfc_source, legacy_source, plain_acad_source):
+                sess.add(src)
+            await sess.flush()
+            sess.add(RadarSource(radar_id=grants_radar_id, source_id=grants_src_id, created_at=NOW))
+            sess.add(RadarSource(radar_id=academic_radar_id, source_id=nsfc_src_id, created_at=NOW))
+            sess.add(RadarSource(radar_id=legacy_radar_id, source_id=legacy_src_id, created_at=NOW))
+            sess.add(
+                CollectionRun(
+                    id=run_id,
+                    source_id=grants_src_id,
+                    triggered_by_user_id=uid,
+                    trigger_type=CollectionTriggerType.MANUAL,
+                    status=CollectionRunStatus.SUCCEEDED,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            await sess.flush()
+            for sid_i, art_id, snap_id, url_i in (
+                (grants_src_id, grants_art_id, grants_snap_id, "https://grants.gov/view/2026-ai"),
+                (nsfc_src_id, nsfc_art_id, nsfc_snap_id, "https://www.nsfc.gov.cn/call/2026-ai"),
+                (legacy_src_id, legacy_art_id, legacy_snap_id, "https://jobs.example.com/gig/1"),
+                (plain_acad_src_id, plain_art_id, plain_snap_id, "https://arxiv.example.org/abs/1"),
+            ):
+                sess.add(
+                    SourceArtifact(
+                        id=art_id,
+                        source_id=sid_i,
+                        artifact_key=url_i,
+                        canonical_url=url_i,
+                        first_seen_at=NOW,
+                        last_seen_at=NOW,
+                        created_at=NOW,
+                        updated_at=NOW,
+                    )
+                )
+                await sess.flush()
+                sess.add(
+                    AcquisitionSnapshot(
+                        id=snap_id,
+                        artifact_id=art_id,
+                        collection_run_id=run_id,
+                        version=1,
+                        fetched_at=NOW,
+                        normalized_content="content",
+                        content_hash="a" * 64,
+                        metadata_hash="b" * 64,
+                        structure_hash="c" * 64,
+                        extractor_version="v1",
+                        quality_score=Decimal("0.9500"),
+                        created_at=NOW,
+                    )
+                )
+            await sess.commit()
+
+        # 1. Real ORM ingestion via record_opportunity_items.
+        grants_cand = RawCandidate(
+            external_id="grants-2026-ai",
+            canonical_url="https://grants.gov/view/2026-ai",
+            raw_text=(
+                "Issuing Agency: U.S. Department of Energy\n"
+                "Region: US\n"
+                "Award ceiling USD 2-5 million for AI grid resilience.\n"
+                "Deadline: 2026-12-31T17:00:00+08:00\n"
+                "Eligibility: Open to SMEs and research institutions."
+            ),
+            content_type="text/html",
+            title="Federal AI Grid Resilience Grant NOFO",
+        )
+        nsfc_cand = RawCandidate(
+            external_id="nsfc-2026-ai",
+            canonical_url="https://www.nsfc.gov.cn/call/2026-ai",
+            raw_text=(
+                "资助机构\uff1a国家自然科学基金委员会\n"
+                "适用地区: CN\n"
+                "资助额度 100-500万元\n"
+                "截止时间\uff1a2026-12-31T17:00:00+08:00\n"
+                "申报条件: 面向高校及科研院所开展人工智能基础研究。"
+            ),
+            content_type="text/html",
+            title="2026年度国家自然科学基金人工智能重点专项项目指南",
+        )
+        legacy_html = (
+            b'<html><head><script type="application/ld+json">'
+            b'{"@type":"JobPosting","title":"React landing page fix",'
+            b'"description":"Build a small React landing page.",'
+            b'"baseSalary":{"currency":"USD","value":{"minValue":50,"maxValue":60}},'
+            b'"estimatedEffortHours":4,"deliveryType":"one_off",'
+            b'"validThrough":"2026-10-06T12:00:00Z","datePosted":"2026-10-05T12:00:00Z"}'
+            b"</script></head><body>React gig</body></html>"
+        )
+        legacy_cand = RawCandidate(
+            external_id="gig-1",
+            canonical_url="https://jobs.example.com/gig/1",
+            raw_text="Build a small React landing page.",
+            content_type="text/html; charset=utf-8",
+            title="React landing page fix",
+        )
+        plain_acad_cand = RawCandidate(
+            external_id="arxiv-1",
+            canonical_url="https://arxiv.example.org/abs/1",
+            raw_text="New attention mechanism for transformers.",
+            content_type="text/html",
+            title="Transformer Attention Paper",
+        )
+
+        async with factory() as sess:
+            g_src = await sess.get(Source, grants_src_id)
+            n_src = await sess.get(Source, nsfc_src_id)
+            l_src = await sess.get(Source, legacy_src_id)
+            p_src = await sess.get(Source, plain_acad_src_id)
+            assert g_src and n_src and l_src and p_src
+            assert (
+                await record_opportunity_items(
+                    sess,  # type: ignore[arg-type]
+                    source=g_src,
+                    evidence=EvidenceResult(
+                        events=1,
+                        writes=(
+                            EvidenceWrite(
+                                artifact_id=grants_art_id,
+                                snapshot_id=grants_snap_id,
+                                change_type="created",
+                                candidate=grants_cand,
+                            ),
+                        ),
+                    ),
+                    body=None,
+                )
+                == 1
+            )
+            assert (
+                await record_opportunity_items(
+                    sess,  # type: ignore[arg-type]
+                    source=n_src,
+                    evidence=EvidenceResult(
+                        events=1,
+                        writes=(
+                            EvidenceWrite(
+                                artifact_id=nsfc_art_id,
+                                snapshot_id=nsfc_snap_id,
+                                change_type="created",
+                                candidate=nsfc_cand,
+                            ),
+                        ),
+                    ),
+                    body=None,
+                )
+                == 1
+            )
+            assert (
+                await record_opportunity_items(
+                    sess,  # type: ignore[arg-type]
+                    source=l_src,
+                    evidence=EvidenceResult(
+                        events=1,
+                        writes=(
+                            EvidenceWrite(
+                                artifact_id=legacy_art_id,
+                                snapshot_id=legacy_snap_id,
+                                change_type="created",
+                                candidate=legacy_cand,
+                            ),
+                        ),
+                    ),
+                    body=legacy_html,
+                )
+                == 1
+            )
+            # Plain academic source without policy config is NOT ingested as an opportunity.
+            assert (
+                await record_opportunity_items(
+                    sess,  # type: ignore[arg-type]
+                    source=p_src,
+                    evidence=EvidenceResult(
+                        events=1,
+                        writes=(
+                            EvidenceWrite(
+                                artifact_id=plain_art_id,
+                                snapshot_id=plain_snap_id,
+                                change_type="created",
+                                candidate=plain_acad_cand,
+                            ),
+                        ),
+                    ),
+                    body=None,
+                )
+                == 0
+            )
+            await sess.commit()
+
+        # Verify persisted OpportunityItem rows reflect P1-2B, P1-5, and P2-4 accurately!
+        async with factory() as sess:
+            items = (await sess.execute(select(OpportunityItem))).scalars().all()
+        by_src = {it.source_id: it for it in items}
+        assert len(by_src) == 3
+        assert by_src[grants_src_id].profile_version == POLICY_PROFILE_VERSION
+        assert by_src[grants_src_id].budget_min == Decimal("2000000.00")
+        assert by_src[grants_src_id].budget_max == Decimal("5000000.00")
+        assert by_src[grants_src_id].currency == "USD"
+        assert by_src[grants_src_id].deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert by_src[nsfc_src_id].profile_version == POLICY_PROFILE_VERSION
+        assert by_src[nsfc_src_id].budget_min == Decimal("1000000.00")
+        assert by_src[nsfc_src_id].budget_max == Decimal("5000000.00")
+        assert by_src[nsfc_src_id].currency == "CNY"
+        assert by_src[nsfc_src_id].deadline == datetime(2026, 12, 31, 9, 0, 0, tzinfo=UTC)
+        assert by_src[legacy_src_id].profile_version == PROFILE_VERSION
+
+        # 2. Real ORM _pending_pairs & _claim_target include BOTH Grants.gov AND Academic radar!
+        pending = await _pending_pairs(factory, batch_size=10)  # type: ignore[arg-type]
+        assert set(pending) == {
+            (by_src[grants_src_id].id, grants_radar_id),
+            (by_src[nsfc_src_id].id, academic_radar_id),
+            (by_src[legacy_src_id].id, legacy_radar_id),
+        }
+        grants_target = await _claim_target(
+            factory,  # type: ignore[arg-type]
+            by_src[grants_src_id].id,
+            grants_radar_id,
+        )
+        academic_target = await _claim_target(
+            factory,  # type: ignore[arg-type]
+            by_src[nsfc_src_id].id,
+            academic_radar_id,
+        )
+        legacy_target = await _claim_target(
+            factory,  # type: ignore[arg-type]
+            by_src[legacy_src_id].id,
+            legacy_radar_id,
+        )
+        assert grants_target is not None
+        assert grants_target.profile_version == POLICY_PROFILE_VERSION
+        assert grants_target.policy_facts is not None
+        assert academic_target is not None
+        assert academic_target.profile_version == POLICY_PROFILE_VERSION
+        assert academic_target.policy_facts is not None
+        assert legacy_target is not None
+        assert legacy_target.profile_version == PROFILE_VERSION
+        assert legacy_target.policy_facts is None
+
+        # 3. Real ORM dispatch_pending_opportunities scores all 3 with exact expected profiles!
+        class StubEvalProvider:
+            name = "stub-e2e"
+            model = "stub-v1"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def evaluate(
+                self, request: OpportunityEvaluationRequest, *, repair_error: str | None = None
+            ) -> ProviderResponse:
+                del request, repair_error
+                self.calls += 1
+                dims = {
+                    "fit": 92,
+                    "expected_value": 88,
+                    "completion_probability": 90,
+                    "effort_efficiency": 85,
+                    "time_to_delivery": 86,
+                    "competition": 20,
+                    "ambiguity": 10,
+                    "risk": 15,
+                    "reason": "Strong verified match.",
+                }
+                return ProviderResponse(json.dumps(dims), ProviderUsage(10, 20, 30))
+
+        provider = StubEvalProvider()
+        completed = await dispatch_pending_opportunities(
+            factory,  # type: ignore[arg-type]
+            provider,
+            Settings(),
+            batch_size=10,
+            now=NOW,
+        )
+        assert completed == 3
+        assert provider.calls == 3
+
+        async with factory() as sess:
+            scores = (await sess.execute(select(OpportunityScore))).scalars().all()
+            payloads = (await sess.execute(select(OpportunityActionPayload))).scalars().all()
+            notifs = (await sess.execute(select(Notification))).scalars().all()
+            usages = (await sess.execute(select(AIUsageRecord))).scalars().all()
+
+        score_by_radar = {s.radar_id: s for s in scores}
+        payload_by_score = {p.opportunity_score_id: p for p in payloads}
+        assert len(scores) == 3
+        assert len(payloads) == 3
+        assert len(notifs) == 3
+        assert len(usages) == 3
+
+        # Grants.gov scored under policy-tender-grant-v1 (NOT freelance-v1!).
+        g_score = score_by_radar[grants_radar_id]
+        assert g_score.score_version == POLICY_SCORE_VERSION
+        assert g_score.hard_filter_passed is True
+        assert g_score.overall_score == Decimal("89.40")
+        assert g_score.recommendation == "act_now"
+        g_payload = payload_by_score[g_score.id]
+        assert g_payload.payload_version == POLICY_PAYLOAD_VERSION
+        assert g_payload.payload["read_only"] is True
+        assert g_payload.payload["issuing_agency"] == "U.S. Department of Energy"
+
+        # Academic Research Grants scored under policy-tender-grant-v1 (not excluded).
+        a_score = score_by_radar[academic_radar_id]
+        assert a_score.score_version == POLICY_SCORE_VERSION
+        assert a_score.hard_filter_passed is True
+        assert a_score.overall_score == Decimal("89.40")
+        assert a_score.recommendation == "act_now"
+        a_payload = payload_by_score[a_score.id]
+        assert a_payload.payload_version == POLICY_PAYLOAD_VERSION
+        assert a_payload.payload["read_only"] is True
+        assert a_payload.payload["issuing_agency"] == "国家自然科学基金委员会"
+
+        # Legacy freelance opportunity remains 100% freelance-v1 backward compatible.
+        l_score = score_by_radar[legacy_radar_id]
+        assert l_score.score_version == SCORE_VERSION
+        assert payload_by_score[l_score.id].payload_version == PAYLOAD_VERSION
+
+        # Second pass is idempotent: no pending pairs remain after scoring.
+        assert await _pending_pairs(factory, batch_size=10) == []  # type: ignore[arg-type]
+        engine.dispose()

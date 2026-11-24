@@ -11,13 +11,18 @@ good facts (or leaves the item absent when nothing was ever extractable).
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domains.policy_tender_grant_policy import resolve_opportunity_profile
+from app.domains.opportunity_policy import PROFILE_VERSION
+from app.domains.policy_tender_grant_policy import (
+    POLICY_PROFILE_VERSION,
+    resolve_opportunity_profile,
+)
 from app.models.entities import Source, SourceFamily
 from app.models.evidence import AcquisitionSnapshot
 from app.models.opportunity import OpportunityItem
@@ -28,18 +33,42 @@ LIFECYCLE_CHANGE_TYPES = frozenset({"created", "content_changed", "removed"})
 _INGESTIBLE_FAMILIES = frozenset({SourceFamily.OPPORTUNITY, SourceFamily.POLICY})
 
 
+def _requests_policy_profile(config: dict[str, Any] | None) -> bool:
+    if not isinstance(config, dict):
+        return False
+    explicit = config.get("opportunity_profile") or config.get("profile_version")
+    if isinstance(explicit, str):
+        normalized = explicit.strip().casefold()
+        if normalized == POLICY_PROFILE_VERSION:
+            return True
+        if normalized == PROFILE_VERSION:
+            return False
+    return config.get("policy_profile_enabled") is True
+
+
+def _is_ingestible_source(source: Source) -> bool:
+    if source.source_family in _INGESTIBLE_FAMILIES:
+        return True
+    return source.source_family == SourceFamily.ACADEMIC and _requests_policy_profile(source.config)
+
+
 def profile_version_for_source(source: Source) -> str:
     """Resolve persisted item profile_version for an ingestible source.
 
     Preserves ``freelance-v1`` as the default for legacy ``opportunity`` sources
     while selecting ``policy-tender-grant-v1`` for ``policy`` sources or explicit
-    source config overrides.
+    source config overrides (including policy-enabled ``opportunity``/``academic``).
     """
+    cfg = source.config if isinstance(source.config, dict) else {}
     family = getattr(source.source_family, "value", str(source.source_family))
+    force_policy = _requests_policy_profile(cfg) or (
+        source.source_family == SourceFamily.POLICY
+        and cfg.get("policy_profile_enabled") is not False
+    )
     return resolve_opportunity_profile(
-        source_family=family,
-        source_config=source.config,
-        policy_profile_enabled=source.source_family == SourceFamily.POLICY,
+        source_family="policy" if force_policy else family,
+        source_config=cfg,
+        policy_profile_enabled=force_policy,
     )
 
 
@@ -50,10 +79,10 @@ async def record_opportunity_items(
     evidence: EvidenceResult,
     body: bytes | None,
 ) -> int:
-    """Advance opportunity items for one observation of an opportunity or policy source.
+    """Advance opportunity items for one observation of an ingestible source.
 
     Returns the number of items created, refreshed or marked removed."""
-    if source.source_family not in _INGESTIBLE_FAMILIES:
+    if not _is_ingestible_source(source):
         return 0
     affected = 0
     for write in evidence.writes:

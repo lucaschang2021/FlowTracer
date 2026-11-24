@@ -227,4 +227,6 @@ CORS_ALLOW_ORIGINS=https://<your-pages-domain>
 - Upstash 免费月命令数接近上限，或需要无休眠的 24/7 毫秒级响应；
 - 需要启用动态浏览器抓取或更高并发的 Celery Worker。
 
-升级时无需修改业务代码：直接在 VPS 上使用仓库已内置的 [`infra/compose.saas.yaml`](../infra/compose.saas.yaml) 启动完整多容器栈（PostgreSQL + `pgvector` + Redis + API + 独立 Worker + Beat），并将前端 `VITE_API_BASE_URL` 指向新 VPS 的 HTTPS 域名即可。
+升级时无需修改业务代码：直接在 VPS 上使用仓库已内置的 [`infra/compose.saas.yaml`](../infra/compose.saas.yaml) 启动完整多容器栈（PostgreSQL + `pgvector` + Redis + API + 独立 Worker + Beat）：
+- **必填独立密钥（fail-closed）**：`infra/compose.saas.yaml` 不内置 `JWT_SECRET` 或 `POSTGRES_PASSWORD` 回退值，缺少任一变量会直接拒绝启动；且当 `FLOWTRACER_ENV=production` 时，后端配置校验器会自动拒绝仓库中的公开示例 `JWT_SECRET`。请先通过上方随机命令分别生成独立的高强度 `JWT_SECRET`（>=32 字节）与 `POSTGRES_PASSWORD`。
+- **默认仅监听本机回环**：`api`（`127.0.0.1:8000`）、`postgres`（`127.0.0.1:5432`）和 `redis`（`127.0.0.1:6379`）默认仅绑定 `127.0.0.1`（避免公网裸露未加密端口）；在 VPS 上推荐通过 Caddy / Nginx 终止 HTTPS TLS 后反向代理到 `127.0.0.1:8000`，并将前端 `VITE_API_BASE_URL` 指向该 HTTPS 域名、后端 `CORS_ALLOW_ORIGINS` 配对前端域名即可。

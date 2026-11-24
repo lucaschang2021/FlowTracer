@@ -2,14 +2,17 @@
 .SYNOPSIS
     Starts the local FlowTracer SaaS Web MVP backend stack on Windows.
 .DESCRIPTION
-    Loads backend/.env (or warns if missing), starts Postgres and Redis via Docker Compose,
-    runs Alembic migrations, starts the API, Celery worker, and Celery beat processes,
-    and probes /api/v1/health/ready until the API reports ready.
+    Loads backend/.env (or warns if missing), ensures unique per-machine local
+    JWT_SECRET and POSTGRES_PASSWORD values (never reusing checked-in public example
+    secrets), binds services to 127.0.0.1 by default, starts Postgres and Redis via
+    Docker Compose, runs Alembic migrations, starts the API, Celery worker, and Celery
+    beat processes, and probes /api/v1/health/ready until the API reports ready.
 #>
 [CmdletBinding()]
 param(
     [string]$EnvFile = "",
     [string]$ComposeFile = "",
+    [string]$BindHost = "127.0.0.1",
     [switch]$SkipDocker,
     [switch]$SkipMigrations,
     [int]$ReadyTimeoutSeconds = 60
@@ -27,12 +30,41 @@ if ([string]::IsNullOrWhiteSpace($ComposeFile)) {
     $ComposeFile = Join-Path $RepoRoot "infra\compose.saas.yaml"
 }
 
+$KnownExampleJwtSecrets = @(
+    "local-example-only-change-before-any-shared-deployment",
+    "unit-test-jwt-secret-at-least-32-bytes-long",
+    "openapi-export-placeholder-at-least-32-bytes"
+)
+$KnownExampleDbPasswords = @(
+    "local-example-only",
+    "flowtracer-local-only"
+)
+
+function New-RandomSecret {
+    param([int]$ByteCount = 36)
+
+    $bytes = New-Object byte[] $ByteCount
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    }
+    finally {
+        $rng.Dispose()
+    }
+    return ([Convert]::ToBase64String($bytes)).Replace("+", "-").Replace("/", "_").TrimEnd("=")
+}
+
 function Import-DotEnvFile {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$WarnIfMissing
+    )
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        Write-Warning "Environment file '$Path' was not found. Copy backend/.env.example to backend/.env before starting; continuing with current process environment."
-        return
+        if ($WarnIfMissing) {
+            Write-Warning "Environment file '$Path' was not found. Copy backend/.env.example to backend/.env; continuing with current process environment and unique generated local secrets."
+        }
+        return 0
     }
 
     $loadedCount = 0
@@ -62,8 +94,90 @@ function Import-DotEnvFile {
             $loadedCount += 1
         }
     }
+    return $loadedCount
+}
 
-    Write-Host "Loaded $loadedCount environment variable(s) from $Path."
+function Read-LocalSecretsMap {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $map
+    }
+    foreach ($rawLine in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        $line = $rawLine.Trim()
+        $sep = $line.IndexOf("=")
+        if ($sep -gt 0) {
+            $map[$line.Substring(0, $sep).Trim()] = $line.Substring($sep + 1).Trim()
+        }
+    }
+    return $map
+}
+
+function Save-LocalSecretsMap {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable]$Map
+    )
+
+    $parent = Split-Path -Path $Path -Parent
+    if (-not [string]::IsNullOrWhiteSpace($parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $lines = foreach ($key in ($Map.Keys | Sort-Object)) { "$key=$($Map[$key])" }
+    Set-Content -LiteralPath $Path -Value $lines -Encoding UTF8
+}
+
+function Ensure-UniqueLocalSecrets {
+    param([Parameter(Mandatory = $true)][string]$StateDir)
+
+    $secretsFile = Join-Path $StateDir "local-secrets.env"
+    $stored = Read-LocalSecretsMap -Path $secretsFile
+    $dirty = $false
+
+    $jwtValue = $env:JWT_SECRET
+    if ([string]::IsNullOrWhiteSpace($jwtValue) -or ($KnownExampleJwtSecrets -contains $jwtValue.Trim())) {
+        if (-not $stored.ContainsKey("JWT_SECRET") -or [string]::IsNullOrWhiteSpace($stored["JWT_SECRET"])) {
+            $stored["JWT_SECRET"] = New-RandomSecret -ByteCount 36
+            $dirty = $true
+        }
+        [System.Environment]::SetEnvironmentVariable("JWT_SECRET", $stored["JWT_SECRET"], "Process")
+        Write-Host "Using unique per-machine local JWT_SECRET (never reusing checked-in example secret)."
+    }
+
+    $pgPass = $env:POSTGRES_PASSWORD
+    if ([string]::IsNullOrWhiteSpace($pgPass) -or ($KnownExampleDbPasswords -contains $pgPass.Trim())) {
+        if (-not $stored.ContainsKey("POSTGRES_PASSWORD") -or [string]::IsNullOrWhiteSpace($stored["POSTGRES_PASSWORD"])) {
+            $stored["POSTGRES_PASSWORD"] = New-RandomSecret -ByteCount 24
+            $dirty = $true
+        }
+        $pgPass = $stored["POSTGRES_PASSWORD"]
+        [System.Environment]::SetEnvironmentVariable("POSTGRES_PASSWORD", $pgPass, "Process")
+        Write-Host "Using unique per-machine local POSTGRES_PASSWORD."
+    }
+
+    if ($dirty) {
+        Save-LocalSecretsMap -Path $secretsFile -Map $stored
+    }
+
+    $dbUrl = $env:DATABASE_URL
+    $needsGeneratedDbUrl = [string]::IsNullOrWhiteSpace($dbUrl)
+    if (-not $needsGeneratedDbUrl) {
+        foreach ($examplePw in $KnownExampleDbPasswords) {
+            if ($dbUrl.Contains(":$examplePw@")) {
+                $needsGeneratedDbUrl = $true
+                break
+            }
+        }
+    }
+    if ($needsGeneratedDbUrl) {
+        $pgPort = if ([string]::IsNullOrWhiteSpace($env:POSTGRES_PORT)) { "5432" } else { $env:POSTGRES_PORT }
+        [System.Environment]::SetEnvironmentVariable(
+            "DATABASE_URL",
+            "postgresql+asyncpg://flowtracer:$pgPass@127.0.0.1:$pgPort/flowtracer",
+            "Process"
+        )
+    }
 }
 
 function Assert-CommandExists {
@@ -115,7 +229,20 @@ function Stop-StartedProcesses {
     }
 }
 
-Import-DotEnvFile -Path $EnvFile
+$loadedCount = Import-DotEnvFile -Path $EnvFile -WarnIfMissing
+if ($loadedCount -gt 0) {
+    Write-Host "Loaded $loadedCount environment variable(s) from $EnvFile."
+}
+
+$stateRoot = if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    Join-Path ([System.IO.Path]::GetTempPath()) "flowtracer-dev-mvp"
+} else {
+    Join-Path $env:LOCALAPPDATA "FlowTracer\dev-mvp"
+}
+Ensure-UniqueLocalSecrets -StateDir $stateRoot
+[System.Environment]::SetEnvironmentVariable("FLOWTRACER_BIND_HOST", $BindHost, "Process")
+[System.Environment]::SetEnvironmentVariable("FLOWTRACER_API_HOST", $BindHost, "Process")
+
 Assert-CommandExists -Name "uv"
 
 if (-not $SkipDocker) {
@@ -123,7 +250,7 @@ if (-not $SkipDocker) {
     if (-not (Test-Path -LiteralPath $ComposeFile -PathType Leaf)) {
         throw "Compose file '$ComposeFile' was not found."
     }
-    Write-Host "Starting postgres and redis via $ComposeFile..."
+    Write-Host "Starting postgres and redis via $ComposeFile (loopback binding: $BindHost)..."
     & docker compose -f $ComposeFile up -d postgres redis
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to start postgres and redis via Docker Compose."
@@ -146,7 +273,7 @@ if (-not $SkipMigrations) {
     }
 }
 
-$apiHost = if ([string]::IsNullOrWhiteSpace($env:FLOWTRACER_API_HOST)) { "127.0.0.1" } else { $env:FLOWTRACER_API_HOST }
+$apiHost = $BindHost
 $apiPort = if ([string]::IsNullOrWhiteSpace($env:FLOWTRACER_API_PORT)) { "8000" } else { $env:FLOWTRACER_API_PORT }
 $logDir = Join-Path ([System.IO.Path]::GetTempPath()) "flowtracer-dev-mvp"
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -155,7 +282,7 @@ $beatSchedule = Join-Path $logDir "celerybeat-schedule"
 $started = @()
 
 try {
-    Write-Host "Starting API, Celery worker, and Celery beat processes..."
+    Write-Host "Starting API ($apiHost`:$apiPort), Celery worker, and Celery beat processes..."
     $apiProc = Start-Process -FilePath "uv" `
         -ArgumentList @("run", "uvicorn", "app.main:app", "--host", $apiHost, "--port", $apiPort, "--no-access-log") `
         -WorkingDirectory $BackendDir `
@@ -208,6 +335,7 @@ try {
     Write-Host ""
     Write-Host "FlowTracer SaaS Web MVP backend is READY."
     Write-Host "  Health ready : $readyUrl"
+    Write-Host "  Bind host    : $apiHost"
     Write-Host "  API PID      : $($apiProc.Id)"
     Write-Host "  Worker PID   : $($workerProc.Id)"
     Write-Host "  Beat PID     : $($beatProc.Id)"

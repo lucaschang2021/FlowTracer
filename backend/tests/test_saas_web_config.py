@@ -12,6 +12,9 @@ from app.core.config import ConfigurationError, Settings, load_settings
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+PROD_JWT_SECRET = "unique-production-test-jwt-secret-at-least-32-bytes"  # noqa: S105
+
+
 @pytest.mark.parametrize("environment", ["development", "test", "production"])
 def test_flowtracer_env_accepts_all_supported_modes(
     monkeypatch: pytest.MonkeyPatch,
@@ -19,6 +22,8 @@ def test_flowtracer_env_accepts_all_supported_modes(
     environment: str,
 ) -> None:
     monkeypatch.setenv("FLOWTRACER_ENV", environment)
+    if environment == "production":
+        monkeypatch.setenv("JWT_SECRET", PROD_JWT_SECRET)
     settings = load_settings()
     assert settings.environment == environment
 
@@ -128,6 +133,8 @@ def test_allow_local_llm_http_explicit_opt_in_for_ai_and_embedding(
     local_url: str,
 ) -> None:
     monkeypatch.setenv("FLOWTRACER_ENV", environment)
+    if environment == "production":
+        monkeypatch.setenv("JWT_SECRET", PROD_JWT_SECRET)
     monkeypatch.setenv("AI_PROVIDER", "openai_compatible")
     monkeypatch.setenv("AI_BASE_URL", local_url)
     monkeypatch.setenv("AI_API_KEY", "ollama")
@@ -181,6 +188,7 @@ def test_allow_local_llm_http_never_weakens_remote_https_or_url_hygiene(
     remote_http_url: str,
 ) -> None:
     monkeypatch.setenv("FLOWTRACER_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET", PROD_JWT_SECRET)
     monkeypatch.setenv("ALLOW_LOCAL_LLM_HTTP", "true")
     monkeypatch.setenv("AI_PROVIDER", "openai_compatible")
     monkeypatch.setenv("AI_BASE_URL", remote_http_url)
@@ -204,6 +212,7 @@ def test_compose_style_empty_optional_env_vars_work_with_fake_providers(
     test_environment: None,
 ) -> None:
     monkeypatch.setenv("FLOWTRACER_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET", PROD_JWT_SECRET)
     monkeypatch.setenv("CORS_ALLOW_ORIGINS", "")
     monkeypatch.setenv("ALLOW_LOCAL_LLM_HTTP", "false")
     monkeypatch.setenv("AI_PROVIDER", "fake")
@@ -336,9 +345,8 @@ async def test_cors_middleware_enforces_explicit_origins_methods_headers_without
 
 
 def test_compose_saas_and_dev_script_structure() -> None:
-    compose_data = yaml.safe_load(
-        (REPO_ROOT / "infra" / "compose.saas.yaml").read_text(encoding="utf-8")
-    )
+    compose_raw = (REPO_ROOT / "infra" / "compose.saas.yaml").read_text(encoding="utf-8")
+    compose_data = yaml.safe_load(compose_raw)
     assert isinstance(compose_data, dict)
     services = compose_data["services"]
     assert {"api", "worker", "beat", "postgres", "redis"}.issubset(services)
@@ -346,6 +354,17 @@ def test_compose_saas_and_dev_script_structure() -> None:
     api_env = services["api"]["environment"]
     for required_env in ("CORS_ALLOW_ORIGINS", "ALLOW_LOCAL_LLM_HTTP", "AI_RESPONSE_FORMAT"):
         assert required_env in api_env
+
+    assert "${JWT_SECRET:?" in api_env["JWT_SECRET"]
+    assert "${POSTGRES_PASSWORD:?" in api_env["DATABASE_URL"]
+    assert "${POSTGRES_PASSWORD:?" in services["postgres"]["environment"]["POSTGRES_PASSWORD"]
+    assert "local-example-only-change-before-any-shared-deployment" not in compose_raw
+    assert "flowtracer-local-only" not in compose_raw
+    assert services["api"]["ports"] == [
+        "${FLOWTRACER_BIND_HOST:-127.0.0.1}:${FLOWTRACER_API_PORT:-8000}:8000"
+    ]
+    assert services["postgres"]["ports"] == ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
+    assert services["redis"]["ports"] == ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
 
     worker_cmd = services["worker"]["command"]
     beat_cmd = services["beat"]["command"]
@@ -366,5 +385,8 @@ def test_compose_saas_and_dev_script_structure() -> None:
         "worker",
         "beat",
         "/api/v1/health/ready",
+        "RandomNumberGenerator",
+        "Ensure-UniqueLocalSecrets",
+        "127.0.0.1",
     ):
         assert expected_fragment in script_text

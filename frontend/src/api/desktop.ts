@@ -113,7 +113,22 @@ export const desktopApi = {
   updateBookmark: (bookmarkId:string,note:string|null) => call<Bookmark>('bookmarks_update', () => webApi.updateBookmark(bookmarkId, note), { bookmarkId, input: { note } }),
   deleteBookmark: (bookmarkId:string) => call<void>('bookmarks_delete', () => webApi.deleteBookmark(bookmarkId), { bookmarkId }),
   searchMemory: (input:MemorySearchInput) => call<MemorySearchResult>('memory_search', () => webApi.searchMemory(input), { input }),
-  opportunities: (input:OpportunityQuery) => call<OpportunityPage>('opportunities_list', () => webApi.opportunities(input), { input }),
+  opportunities: (input:OpportunityQuery) => call<OpportunityPage>(
+    'opportunities_list',
+    () => webApi.opportunities(input),
+    {
+      input: {
+        page: input.page,
+        pageSize: input.pageSize,
+        ...(input.radarId !== undefined ? { radarId: input.radarId } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.recommendation !== undefined ? { recommendation: input.recommendation } : {}),
+        ...(input.minScore !== undefined ? { minScore: input.minScore } : {}),
+        ...(input.currency !== undefined ? { currency: input.currency } : {}),
+        ...(input.deadline !== undefined ? { deadline: input.deadline } : {}),
+      },
+    },
+  ),
   opportunity: (opportunityId:string) => call<Opportunity>('opportunities_get', () => webApi.opportunity(opportunityId), { opportunityId }),
   actionPayload: (opportunityId:string) => call<ActionPayload>('opportunities_action_payload', () => webApi.actionPayload(opportunityId), { opportunityId }),
   notifications: (input:NotificationQuery) => call<NotificationPage>('notifications_list', () => webApi.notifications(input), { input }),

@@ -1,9 +1,4 @@
-"""ACQ-1G opportunity evaluation (docs/24 §5/§6, ADR-025/ADR-037).
-
-Per (opportunity, radar): claim -> profile-aware hard filter (no AI before it) ->
-bounded provider call (<=3 calls, 2/4s backoff, one repair) -> score + immutable
-action payload + notification fact in one transaction.
-"""
+"""ACQ-1G opportunity evaluation: claim -> profile hard filter -> provider -> score + payload."""
 
 from __future__ import annotations
 
@@ -31,7 +26,7 @@ from app.domains.provider_ports import (
     ProviderError,
     ProviderResponse,
 )
-from app.models.entities import AIUsageRecord, Radar, RadarSource, RadarType, ResourceStatus, Source
+from app.models import entities as ent
 from app.models.notification import Notification, NotificationStatus
 from app.models.opportunity import OpportunityActionPayload, OpportunityItem, OpportunityScore
 from app.services.intelligence import calculate_cost
@@ -39,7 +34,8 @@ from app.services.notifications import notification_priority
 from app.services.opportunity_payload import build_action_payload, payload_digest
 
 EVAL_BUDGET_SECONDS, MAX_EVAL_CALLS, MAX_REASON_CHARS = 120.0, 3, 1000
-_EVALUABLE_RADAR_TYPES = (RadarType.OPPORTUNITY, RadarType.POLICY)
+_EVALUABLE_RADAR_TYPES = (ent.RadarType.OPPORTUNITY, ent.RadarType.POLICY, ent.RadarType.ACADEMIC)
+_POLICY_FAMILIES = frozenset({ent.SourceFamily.POLICY, ent.SourceFamily.ACADEMIC})
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,19 +65,20 @@ def facts_for_item(item: OpportunityItem) -> op.OpportunityFacts:
     m, maint = meta.get("required_meetings"), meta.get("maintenance_required")
     req_m = m if isinstance(m, int) and not isinstance(m, bool) else None
     skills = tuple(str(s) for s in (item.skills or ()))
+    i = item
     return op.OpportunityFacts(
-        item.title,
-        item.description,
-        item.source_url,
-        item.platform,
-        item.budget_min,
-        item.budget_max,
-        item.currency,
+        i.title,
+        i.description,
+        i.source_url,
+        i.platform,
+        i.budget_min,
+        i.budget_max,
+        i.currency,
         skills,
-        item.deadline,
-        item.published_at,
-        item.estimated_effort_hours,
-        item.delivery_type,
+        i.deadline,
+        i.published_at,
+        i.estimated_effort_hours,
+        i.delivery_type,
         req_m,
         maint if isinstance(maint, bool) else None,
     )
@@ -89,41 +86,47 @@ def facts_for_item(item: OpportunityItem) -> op.OpportunityFacts:
 
 def select_evaluation_profile(
     item: OpportunityItem,
-    radar: Radar,
-    source: Source,
+    radar: ent.Radar,
+    source: ent.Source,
     *,
     policy_profile_enabled: bool = False,
 ) -> tuple[str, ptg.PolicyTenderGrantProfile]:
     """Select active domain profile (freelance-v1 default; policy-tender-grant-v1 opt-in)."""
+    cfg = source.config if isinstance(source.config, dict) else {}
+    fam = getattr(source.source_family, "value", str(source.source_family))
+    opt_out = cfg.get("policy_profile_enabled") is False
+    force_pol = cfg.get("policy_profile_enabled") is True or (
+        not opt_out and source.source_family in _POLICY_FAMILIES
+    )
     profile = ptg.resolve_opportunity_profile(
         item_profile_version=item.profile_version,
-        source_family=getattr(source.source_family, "value", str(source.source_family)),
-        source_config=source.config,
+        source_family="policy" if force_pol else fam,
+        source_config=cfg,
         radar_type=getattr(radar.radar_type, "value", str(radar.radar_type)),
         radar_categories=tuple(str(c) for c in (radar.categories or ())),
-        policy_profile_enabled=policy_profile_enabled,
+        policy_profile_enabled=policy_profile_enabled or force_pol,
     )
     if profile == ptg.POLICY_PROFILE_VERSION:
-        return profile, ptg.policy_profile_from_config(source.config)
+        return profile, ptg.policy_profile_from_config(cfg)
     return profile, ptg.DEFAULT_POLICY_PROFILE
 
 
 def _request_for(
-    item: OpportunityItem, radar: Radar, facts: op.OpportunityFacts
+    item: OpportunityItem, radar: ent.Radar, facts: op.OpportunityFacts
 ) -> OpportunityEvaluationRequest:
-    kws = tuple(str(k) for k in (radar.keywords or ()))
+    i, kws = item, tuple(str(k) for k in (radar.keywords or ()))
     return OpportunityEvaluationRequest(
-        item.title,
-        item.description,
-        item.platform,
-        item.budget_min,
-        item.budget_max,
-        item.currency,
+        i.title,
+        i.description,
+        i.platform,
+        i.budget_min,
+        i.budget_max,
+        i.currency,
         facts.skills,
-        item.deadline,
-        item.published_at,
-        item.estimated_effort_hours,
-        item.delivery_type,
+        i.deadline,
+        i.published_at,
+        i.estimated_effort_hours,
+        i.delivery_type,
         radar.name,
         radar.goal,
         kws,
@@ -160,18 +163,18 @@ async def _claim_target(
         )
         row = (
             await session.execute(
-                select(OpportunityItem, Radar, Source)
-                .join(Source, Source.id == OpportunityItem.source_id)
-                .join(RadarSource, RadarSource.source_id == OpportunityItem.source_id)
-                .join(Radar, Radar.id == RadarSource.radar_id)
+                select(OpportunityItem, ent.Radar, ent.Source)
+                .join(ent.Source, ent.Source.id == OpportunityItem.source_id)
+                .join(ent.RadarSource, ent.RadarSource.source_id == OpportunityItem.source_id)
+                .join(ent.Radar, ent.Radar.id == ent.RadarSource.radar_id)
                 .where(
                     OpportunityItem.id == opportunity_id,
                     OpportunityItem.status == "active",
-                    Radar.id == radar_id,
-                    Radar.user_id == OpportunityItem.user_id,
-                    Radar.radar_type.in_(_EVALUABLE_RADAR_TYPES),
-                    Radar.status == ResourceStatus.ACTIVE,
-                    Radar.deleted_at.is_(None),
+                    ent.Radar.id == radar_id,
+                    ent.Radar.user_id == OpportunityItem.user_id,
+                    ent.Radar.radar_type.in_(_EVALUABLE_RADAR_TYPES),
+                    ent.Radar.status == ent.ResourceStatus.ACTIVE,
+                    ent.Radar.deleted_at.is_(None),
                 )
             )
         ).one_or_none()
@@ -251,16 +254,7 @@ async def _run_provider(
         result = await _call_provider(target.request, provider, repair_error, remaining)
         dur_ms = round((time.monotonic() - call_started) * 1000)
         err_code = None if result.error is None else result.error.code
-        await _record_usage(
-            factory,
-            target,
-            provider,
-            settings,
-            result.response,
-            dur_ms,
-            result.error is None,
-            err_code,
-        )
+        await _record_usage(factory, target, provider, settings, result.response, dur_ms, err_code)
         if result.error is None:
             return result.evaluation
         last_error = result.error
@@ -325,14 +319,13 @@ async def _record_usage(
     settings: Settings,
     response: ProviderResponse | None,
     duration_ms: int,
-    succeeded: bool,
     error_code: str | None,
 ) -> None:
     u = response.usage if response else None
     in_t, out_t, tot_t = (u.input_tokens, u.output_tokens, u.total_tokens) if u else (0, 0, 0)
     async with factory() as session:
         session.add(
-            AIUsageRecord(
+            ent.AIUsageRecord(
                 user_id=target.user_id,
                 analysis_id=None,
                 task_type="opportunity_evaluation",
@@ -343,7 +336,7 @@ async def _record_usage(
                 total_tokens=tot_t,
                 estimated_cost=calculate_cost(in_t, out_t, settings),
                 duration_ms=max(0, duration_ms),
-                succeeded=succeeded,
+                succeeded=error_code is None,
                 error_code=error_code,
             )
         )
@@ -473,11 +466,13 @@ async def _maybe_notify(
     now: datetime,
 ) -> bool:
     item = await session.get(OpportunityItem, target.opportunity_id)
-    radar = await session.get(Radar, target.radar_id)
+    radar = await session.get(ent.Radar, target.radar_id)
     if item is None or radar is None:
         return False
     radar_active = (
-        radar.status == ResourceStatus.ACTIVE and radar.deleted_at is None and radar.id is not None
+        radar.status == ent.ResourceStatus.ACTIVE
+        and radar.deleted_at is None
+        and radar.id is not None
     )
     eligible = op.notification_qualified(
         hard_filter_passed=True,
@@ -524,22 +519,22 @@ async def _pending_pairs(
         select(func.max(OpportunityScore.scored_at))
         .where(
             OpportunityScore.opportunity_id == OpportunityItem.id,
-            OpportunityScore.radar_id == Radar.id,
+            OpportunityScore.radar_id == ent.Radar.id,
         )
         .scalar_subquery()
     )
     async with factory() as session:
         rows = (
             await session.execute(
-                select(OpportunityItem.id, Radar.id)
-                .join(RadarSource, RadarSource.source_id == OpportunityItem.source_id)
-                .join(Radar, Radar.id == RadarSource.radar_id)
+                select(OpportunityItem.id, ent.Radar.id)
+                .join(ent.RadarSource, ent.RadarSource.source_id == OpportunityItem.source_id)
+                .join(ent.Radar, ent.Radar.id == ent.RadarSource.radar_id)
                 .where(
                     OpportunityItem.status == "active",
-                    Radar.user_id == OpportunityItem.user_id,
-                    Radar.radar_type.in_(_EVALUABLE_RADAR_TYPES),
-                    Radar.status == ResourceStatus.ACTIVE,
-                    Radar.deleted_at.is_(None),
+                    ent.Radar.user_id == OpportunityItem.user_id,
+                    ent.Radar.radar_type.in_(_EVALUABLE_RADAR_TYPES),
+                    ent.Radar.status == ent.ResourceStatus.ACTIVE,
+                    ent.Radar.deleted_at.is_(None),
                     or_(latest.is_(None), latest < OpportunityItem.updated_at),
                 )
                 .order_by(OpportunityItem.created_at.asc(), OpportunityItem.id.asc())

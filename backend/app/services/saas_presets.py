@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -34,6 +36,8 @@ from app.models.entities import (
 from app.services.saas_quotas import enforce_radar_quota, enforce_source_quota
 from app.services.url_normalization import normalize_source_url
 
+PRESET_OPPORTUNITY_PROFILE = "policy-tender-grant-v1"
+
 
 @dataclass(frozen=True, slots=True)
 class AppliedPresetResult:
@@ -56,6 +60,38 @@ def list_catalog_presets(
 
 def _display_language(language: PresetLanguage) -> DisplayLanguage:
     return "en" if language == "en" else "zh"
+
+
+def _preset_source_config() -> dict[str, Any]:
+    return {
+        "opportunity_profile": PRESET_OPPORTUNITY_PROFILE,
+        "policy_profile_enabled": True,
+    }
+
+
+def _merge_reused_source_config(source: Source) -> None:
+    current = dict(source.config or {})
+    if "opportunity_profile" in current:
+        return
+    current["opportunity_profile"] = PRESET_OPPORTUNITY_PROFILE
+    current.setdefault("policy_profile_enabled", True)
+    source.config = current
+
+
+def _extract_payload_discovery_and_profile(
+    preset: SourcePreset,
+    display_lang: DisplayLanguage,
+) -> tuple[DiscoveryMode, dict[str, Any]]:
+    payload = preset.to_source_payload(display_lang)
+    raw_mode = payload.get("discovery_mode", preset.discovery_mode)
+    discovery_mode = DiscoveryMode(str(raw_mode))
+    raw_profile = payload.get("acquisition_profile")
+    profile: dict[str, Any] = {}
+    if isinstance(raw_profile, dict) and raw_profile:
+        cloned = json.loads(json.dumps(raw_profile))
+        if isinstance(cloned, dict):
+            profile = cloned
+    return discovery_mode, profile
 
 
 def _build_radar(
@@ -87,6 +123,9 @@ def _build_source(
     original_url: str,
     normalized_url: str,
 ) -> Source:
+    discovery_mode, acquisition_profile = _extract_payload_discovery_and_profile(
+        preset, display_lang
+    )
     return Source(
         id=uuid4(),
         user_id=user_id,
@@ -96,12 +135,12 @@ def _build_source(
         normalized_url=normalized_url,
         poll_interval_minutes=preset.poll_interval_minutes,
         status=ResourceStatus.ACTIVE,
-        config={},
+        config=_preset_source_config(),
         source_family=SourceFamily(preset.source_family),
         acquisition_mode=AcquisitionMode.AUTO,
-        discovery_mode=DiscoveryMode(preset.discovery_mode),
+        discovery_mode=discovery_mode,
         profile_version="acq-source-v1",
-        acquisition_profile={},
+        acquisition_profile=acquisition_profile,
     )
 
 
@@ -144,20 +183,21 @@ async def _existing_bound_source_ids(
     return set(rows)
 
 
-def _resolve_sources(
+def _prepare_sources(
     session: AsyncSession,
     *,
     user_id: UUID,
     display_lang: DisplayLanguage,
     source_specs: tuple[tuple[SourcePreset, str, str], ...],
     existing_sources: dict[str, Source],
-) -> tuple[list[UUID], int, int]:
+) -> tuple[list[UUID], list[Source], int]:
     resolved_ids: list[UUID] = []
-    created = 0
+    created_sources: list[Source] = []
     reused = 0
     for item, original_url, normalized_url in source_specs:
         existing_source = existing_sources.get(normalized_url)
         if existing_source is not None:
+            _merge_reused_source_config(existing_source)
             resolved_ids.append(existing_source.id)
             reused += 1
             continue
@@ -169,11 +209,10 @@ def _resolve_sources(
             normalized_url=normalized_url,
         )
         session.add(source)
-        session.add(SourceAcquisitionState(source_id=source.id))
         existing_sources[normalized_url] = source
         resolved_ids.append(source.id)
-        created += 1
-    return resolved_ids, created, reused
+        created_sources.append(source)
+    return resolved_ids, created_sources, reused
 
 
 async def _bind_missing_sources(
@@ -243,26 +282,33 @@ async def apply_radar_preset(
             user_id=user_id, preset=preset, display_lang=display_lang, language=language
         )
         session.add(radar)
+        await session.flush()
 
-    resolved_ids, sources_created, sources_reused = _resolve_sources(
+    resolved_ids, created_sources, sources_reused = _prepare_sources(
         session,
         user_id=user_id,
         display_lang=display_lang,
         source_specs=source_specs,
         existing_sources=existing_sources,
     )
+    if created_sources:
+        await session.flush()
+        for source in created_sources:
+            session.add(SourceAcquisitionState(source_id=source.id))
+
     sources_bound = await _bind_missing_sources(
         session,
         radar_id=radar.id,
         source_ids=resolved_ids,
         check_existing=existing_radar is not None,
     )
+    await session.flush()
     await session.commit()
     return AppliedPresetResult(
         preset_id=preset.preset_id,
         radar_id=radar.id,
         radar_name=radar.name,
-        sources_created=sources_created,
+        sources_created=len(created_sources),
         sources_reused=sources_reused,
         sources_bound=sources_bound,
     )

@@ -1705,6 +1705,12 @@ export function createWebApi(options?: WebApiOptions) {
       if (input.deadline && !validDatetime(input.deadline)) {
         throw localError('invalid_input', 'Opportunity filters are outside the frozen contract');
       }
+      if (input.deadlineAfter && !validDatetime(input.deadlineAfter)) {
+        throw localError('invalid_input', 'Opportunity filters are outside the frozen contract');
+      }
+      if (input.deadlineAfter && input.deadline && Date.parse(input.deadlineAfter) > Date.parse(input.deadline)) {
+        throw localError('invalid_input', 'Opportunity deadline window start must not be after deadline');
+      }
       const params = new URLSearchParams({ page: String(page), page_size: String(size) });
       if (radarId) params.set('radar_id', radarId);
       if (input.status) params.set('status', input.status);
@@ -1712,6 +1718,7 @@ export function createWebApi(options?: WebApiOptions) {
       if (input.minScore !== undefined && input.minScore !== null) params.set('min_score', String(input.minScore));
       if (currency) params.set('currency', currency);
       if (input.deadline) params.set('deadline', input.deadline);
+      if (input.deadlineAfter) params.set('deadline_after', input.deadlineAfter);
 
       const { data } = await protectedJson<RawPage<RawOpportunity>>('GET', `opportunities?${params.toString()}`, {
         expectedStatus: 200,

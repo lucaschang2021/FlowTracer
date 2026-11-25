@@ -33,10 +33,19 @@ from app.models.entities import (
     SourceFamily,
     SourceType,
 )
-from app.services.saas_quotas import enforce_radar_quota, enforce_source_quota
+from app.services.saas_quotas import (
+    acquire_quota_lock,
+    enforce_radar_quota,
+    enforce_source_quota,
+)
 from app.services.url_normalization import normalize_source_url
 
 PRESET_OPPORTUNITY_PROFILE = "policy-tender-grant-v1"
+_EXPLICIT_PROFILE_CONFIG_KEYS: tuple[str, ...] = (
+    "opportunity_profile",
+    "profile_version",
+    "policy_profile_enabled",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,11 +80,45 @@ def _preset_source_config() -> dict[str, Any]:
 
 def _merge_reused_source_config(source: Source) -> None:
     current = dict(source.config or {})
-    if "opportunity_profile" in current:
+    if any(key in current for key in _EXPLICIT_PROFILE_CONFIG_KEYS):
         return
     current["opportunity_profile"] = PRESET_OPPORTUNITY_PROFILE
-    current.setdefault("policy_profile_enabled", True)
+    current["policy_profile_enabled"] = True
     source.config = current
+
+
+def _is_policy_profile_opted_out(config: dict[str, Any] | None) -> bool:
+    current = config or {}
+    if current.get("policy_profile_enabled") is False:
+        return True
+    for key in ("opportunity_profile", "profile_version"):
+        raw = current.get(key)
+        if isinstance(raw, str) and raw.strip().casefold() == "freelance-v1":
+            return True
+    return False
+
+
+def _maybe_upgrade_legacy_url_discovery(
+    source: Source,
+    *,
+    preset: SourcePreset,
+    display_lang: DisplayLanguage,
+) -> None:
+    if source.source_type != SourceType.URL:
+        return
+    if source.discovery_mode != DiscoveryMode.SINGLE_PAGE:
+        return
+    if source.acquisition_profile:
+        return
+    if _is_policy_profile_opted_out(source.config):
+        return
+    discovery_mode, acquisition_profile = _extract_payload_discovery_and_profile(
+        preset, display_lang
+    )
+    if discovery_mode == DiscoveryMode.SINGLE_PAGE:
+        return
+    source.discovery_mode = discovery_mode
+    source.acquisition_profile = acquisition_profile
 
 
 def _extract_payload_discovery_and_profile(
@@ -198,6 +241,9 @@ def _prepare_sources(
         existing_source = existing_sources.get(normalized_url)
         if existing_source is not None:
             _merge_reused_source_config(existing_source)
+            _maybe_upgrade_legacy_url_discovery(
+                existing_source, preset=item, display_lang=display_lang
+            )
             resolved_ids.append(existing_source.id)
             reused += 1
             continue
@@ -247,6 +293,9 @@ async def apply_radar_preset(
     preset = get_radar_preset(preset_id)
     if preset is None:
         raise AppError(status_code=404, code="preset_not_found", message="Preset not found")
+
+    await acquire_quota_lock(session, scope="radars", user_id=user_id)
+    await acquire_quota_lock(session, scope="sources", user_id=user_id)
 
     display_lang = _display_language(language)
     radar_name = preset.localized_name(display_lang)

@@ -57,6 +57,7 @@ from app.models.entities import (
     CollectionRun,
     CollectionRunStatus,
     CollectionTriggerType,
+    DiscoveryMode,
     Document,
     DocumentStatus,
     Radar,
@@ -67,6 +68,7 @@ from app.models.entities import (
     ResourceStatus,
     Source,
     SourceAcquisitionState,
+    SourceFamily,
     SourceType,
     User,
 )
@@ -74,9 +76,16 @@ from app.models.evidence import AcquisitionSnapshot, SourceArtifact
 from app.models.opportunity import OpportunityItem, OpportunityScore
 from app.models.saas import UserWebhookConfig
 from app.schemas.resources import AcquisitionProfileV1, RadarCreate, SourceCreate
-from app.services import intelligence, opportunity_queries, resources, saas_presets
+from app.services import (
+    intelligence,
+    opportunity_evaluation,
+    opportunity_queries,
+    resources,
+    saas_presets,
+)
 from app.services.acquisition_policy import effective_site_policy
-from app.services.saas_quotas import _acquire_quota_lock
+from app.services.saas_quotas import acquire_quota_lock
+from app.services.url_normalization import normalize_source_url
 
 
 @compiles(JSONB, "sqlite")
@@ -490,7 +499,7 @@ async def test_manual_create_radar_and_source_enforce_quotas_and_pg_advisory_loc
             executed_locks.append((str(stmt), params))
 
     uid = uuid4()
-    await _acquire_quota_lock(_FakePgSession(), scope="radars", user_id=uid)  # type: ignore[arg-type]
+    await acquire_quota_lock(_FakePgSession(), scope="radars", user_id=uid)  # type: ignore[arg-type]
     assert len(executed_locks) == 1
     assert "pg_advisory_xact_lock" in executed_locks[0][0]
     assert isinstance(executed_locks[0][1]["key"], int)
@@ -899,5 +908,254 @@ async def test_opportunities_deadline_after_and_before_window_filters_expired_no
         body = resp.json()
         assert body["total"] == 1
         assert [item["title"] for item in body["items"]] == ["Due In 3 Days"]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_apply_radar_preset_acquires_advisory_locks_before_existence_queries() -> None:
+    """P2-1: Advisory locks (radars -> sources) precede SELECT existing_radar / sources."""
+    from app.services.saas_quotas import _advisory_lock_key
+
+    uid = uuid4()
+    events: list[tuple[str, Any]] = []
+
+    class _FakePgDialect:
+        name = "postgresql"
+
+    class _FakePgBind:
+        dialect = _FakePgDialect()
+
+    class _EmptyScalars:
+        def all(self) -> list[Any]:
+            return []
+
+    class _RecordingPgSession:
+        bind = _FakePgBind()
+
+        def add(self, _obj: Any) -> None:
+            return None
+
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> None:
+            sql = str(stmt)
+            if "pg_advisory_xact_lock" in sql and params is not None:
+                events.append(("lock", params["key"]))
+
+        async def scalar(self, stmt: Any, _params: Any = None) -> Any:
+            sql = str(stmt.compile())
+            if "FROM radars" in sql:
+                events.append(("select_radar", None))
+            return None
+
+        async def scalars(self, stmt: Any, _params: Any = None) -> _EmptyScalars:
+            sql = str(stmt.compile())
+            if "FROM sources" in sql:
+                events.append(("select_sources", None))
+            return _EmptyScalars()
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    result = await saas_presets.apply_radar_preset(
+        _RecordingPgSession(),  # type: ignore[arg-type]
+        user_id=uid,
+        preset_id="cn-central-provincial-policy",
+        language="zh",
+        settings=None,
+    )
+    assert result.sources_created >= 1
+    assert events[:4] == [
+        ("lock", _advisory_lock_key("radars", uid)),
+        ("lock", _advisory_lock_key("sources", uid)),
+        ("select_radar", None),
+        ("select_sources", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_preset_apply_upgrades_legacy_url_discovery_while_preserving_customizations() -> None:
+    """P2-2: Legacy SINGLE_PAGE + {} URL sources upgrade; user-customized ones stay untouched."""
+    engine, factory, _sql = _create_fk_sqlite_factory()
+    try:
+        user = await _seed_user(factory)
+        preset_sources = sources_for_radar_preset("cn-central-provincial-policy")
+        assert len(preset_sources) >= 3
+        orig0, norm0 = normalize_source_url(preset_sources[0].url)
+        orig2, norm2 = normalize_source_url(preset_sources[2].url)
+
+        async with factory() as session:
+            # 1) Legacy URL source: SINGLE_PAGE + empty {} acquisition_profile -> MUST upgrade.
+            legacy_source = Source(
+                id=uuid4(),
+                user_id=user.id,
+                name="Legacy Gov",
+                source_type=SourceType.URL,
+                url=orig0,
+                normalized_url=norm0,
+                poll_interval_minutes=60,
+                status=ResourceStatus.ACTIVE,
+                config={},
+                source_family=SourceFamily.POLICY,
+                discovery_mode=DiscoveryMode.SINGLE_PAGE,
+                acquisition_profile={},
+            )
+            session.add(legacy_source)
+
+            # 2) User API-created source with customized non-empty profile -> MUST stay untouched.
+            api_custom_source = await resources.create_source(
+                session,
+                user_id=user.id,
+                payload=SourceCreate.model_validate(
+                    {
+                        "name": "API Custom Source",
+                        "source_type": "url",
+                        "url": preset_sources[1].url,
+                        "discovery_mode": "single_page",
+                        "acquisition_profile": {
+                            "resource_budget": {"max_depth": 0, "max_pages": 7},
+                            "site_policy": {"allowed_content_types": ["text/html"]},
+                        },
+                    }
+                ),
+            )
+
+            # 3) User customized discovery_mode (non-SINGLE_PAGE) with empty profile -> untouched.
+            mode_custom_source = Source(
+                id=uuid4(),
+                user_id=user.id,
+                name="Custom Mode Gov",
+                source_type=SourceType.URL,
+                url=orig2,
+                normalized_url=norm2,
+                poll_interval_minutes=60,
+                status=ResourceStatus.ACTIVE,
+                config={},
+                source_family=SourceFamily.POLICY,
+                discovery_mode=DiscoveryMode.SAME_DOMAIN,
+                acquisition_profile={},
+            )
+            session.add(mode_custom_source)
+            await session.commit()
+
+        async with factory() as session:
+            applied = await saas_presets.apply_radar_preset(
+                session,
+                user_id=user.id,
+                preset_id="cn-central-provincial-policy",
+                language="zh",
+            )
+            assert applied.sources_reused == 3
+            assert applied.sources_created == 0
+
+            upgraded = await session.scalar(select(Source).where(Source.id == legacy_source.id))
+            kept_api = await session.scalar(select(Source).where(Source.id == api_custom_source.id))
+            kept_mode = await session.scalar(
+                select(Source).where(Source.id == mode_custom_source.id)
+            )
+            assert upgraded is not None and kept_api is not None and kept_mode is not None
+
+            # Legacy source upgraded to preset discovery_mode + bounded acquisition_profile.
+            assert upgraded.discovery_mode.value == preset_sources[0].discovery_mode
+            assert upgraded.discovery_mode != DiscoveryMode.SINGLE_PAGE
+            assert upgraded.acquisition_profile["resource_budget"]["max_depth"] == 1
+            assert upgraded.acquisition_profile["resource_budget"]["max_pages"] == 25
+            assert (
+                "application/pdf"
+                in upgraded.acquisition_profile["site_policy"]["allowed_content_types"]
+            )
+            assert upgraded.config == {
+                "opportunity_profile": "policy-tender-grant-v1",
+                "policy_profile_enabled": True,
+            }
+
+            # User API-customized profile and discovery_mode preserved.
+            assert kept_api.discovery_mode == DiscoveryMode.SINGLE_PAGE
+            assert kept_api.acquisition_profile["resource_budget"]["max_pages"] == 7
+            assert kept_api.acquisition_profile["site_policy"]["allowed_content_types"] == [
+                "text/html"
+            ]
+
+            # User custom discovery_mode preserved (not clobbered).
+            assert kept_mode.discovery_mode == DiscoveryMode.SAME_DOMAIN
+            assert kept_mode.acquisition_profile == {}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_preset_apply_preserves_explicit_opt_out_and_freelance_profile_choices() -> None:
+    """P2-3: Reused sources with explicit opt-out or freelance-v1 stay untouched & freelance-v1."""
+    engine, factory, _sql = _create_fk_sqlite_factory()
+    try:
+        user = await _seed_user(factory)
+        preset_sources = sources_for_radar_preset("cn-central-provincial-policy")
+        assert len(preset_sources) >= 3
+        specs = [
+            (preset_sources[0], {"policy_profile_enabled": False}),
+            (preset_sources[1], {"profile_version": "freelance-v1"}),
+            (preset_sources[2], {"opportunity_profile": "freelance-v1"}),
+        ]
+        seeded_ids: list[UUID] = []
+        async with factory() as session:
+            for idx, (preset_src, cfg) in enumerate(specs):
+                orig_url, norm_url = normalize_source_url(preset_src.url)
+                src = Source(
+                    id=uuid4(),
+                    user_id=user.id,
+                    name=f"Opt-Out Source {idx}",
+                    source_type=SourceType.URL,
+                    url=orig_url,
+                    normalized_url=norm_url,
+                    poll_interval_minutes=60,
+                    status=ResourceStatus.ACTIVE,
+                    config=dict(cfg),
+                    source_family=SourceFamily.POLICY,
+                    discovery_mode=DiscoveryMode.SINGLE_PAGE,
+                    acquisition_profile={},
+                )
+                session.add(src)
+                seeded_ids.append(src.id)
+            await session.commit()
+
+        async with factory() as session:
+            applied = await saas_presets.apply_radar_preset(
+                session,
+                user_id=user.id,
+                preset_id="cn-central-provincial-policy",
+                language="zh",
+            )
+            assert applied.sources_reused == 3
+            assert applied.sources_created == 0
+            radar = await session.scalar(select(Radar).where(Radar.id == applied.radar_id))
+            assert radar is not None
+
+            for src_id, (_preset_src, expected_cfg) in zip(seeded_ids, specs, strict=True):
+                row = await session.scalar(select(Source).where(Source.id == src_id))
+                assert row is not None
+                # Config, discovery_mode, and acquisition_profile MUST NOT be overwritten.
+                assert row.config == expected_cfg
+                assert row.discovery_mode == DiscoveryMode.SINGLE_PAGE
+                assert row.acquisition_profile == {}
+
+                # Verify real opportunity_evaluation profile selector stays on freelance-v1.
+                item = OpportunityItem(
+                    id=uuid4(),
+                    user_id=user.id,
+                    source_id=row.id,
+                    artifact_id=uuid4(),
+                    snapshot_id=uuid4(),
+                    profile_version="freelance-v1",
+                    title="Freelance Contract",
+                    description="Web consulting gig",
+                    source_url=row.url,
+                    status="active",
+                )
+                selected_profile, _policy_cfg = opportunity_evaluation.select_evaluation_profile(
+                    item, radar, row
+                )
+                assert selected_profile == "freelance-v1"
     finally:
         engine.dispose()

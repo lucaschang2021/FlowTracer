@@ -219,7 +219,7 @@ CORS_ALLOW_ORIGINS=https://<your-pages-domain>
 - **Render Free Web Service**：512 MiB 内存（`--pool=solo --concurrency=1` 单并发采集与分析），无访问 15 分钟自动休眠（可通过第 6 步 Keepalive 缓解），月免费运行时长 750 小时（够跑 1 个完整单容器实例）。
 - **Neon Free PostgreSQL**：0.5 GiB 存储与月度免费 CU-hours，闲置自动缩容（首请求冷启动约 1–3 秒，容器迁移已内置重试）。
 - **Upstash Free Redis**：每月 500,000 次免费命令；嵌入式 Celery Beat 与低频轮询（建议来源间隔 `>= 60–180` 分钟）可稳定留在免费额度内。
-- **免费 LLM API**：受限于免费层 RPM/TPM 速率限制，建议通过 `FREE_BETA_MAX_RADARS=3`、`FREE_BETA_MAX_SOURCES=15`、`FREE_BETA_DAILY_ANALYSES=50` 控制用量。
+- **免费 LLM API**：受限于免费层 RPM/TPM 速率限制，建议通过 `FREE_BETA_MAX_RADARS=3`、`FREE_BETA_MAX_SOURCES=15`、`FREE_BETA_DAILY_ANALYSES=50` 控制用量。需要透明说明：`FREE_BETA_DAILY_ANALYSES` 仅限制每日 `Analysis` 管线调用（新闻/信号智能分析），而政策/招投标/科研基金 `Opportunity` 机会评估运行在独立评估管线上、不计入 `FREE_BETA_DAILY_ANALYSES`；为约束总体 LLM 成本，建议同步调优来源的 `poll_interval_minutes`（如 `60–180` 分钟）与 `FREE_BETA_MAX_SOURCES`。
 
 ### 何时升级到 $5/月 VPS + `infra/compose.saas.yaml`
 当出现以下任意信号时，建议平滑迁移到 1 台 $5/月 VPS（2 vCPU / 2–4 GiB RAM，如 Hetzner / Vultr / 阿里云 / 腾讯云轻量）：

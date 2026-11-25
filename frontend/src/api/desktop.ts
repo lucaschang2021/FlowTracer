@@ -126,6 +126,7 @@ export const desktopApi = {
         ...(input.minScore !== undefined ? { minScore: input.minScore } : {}),
         ...(input.currency !== undefined ? { currency: input.currency } : {}),
         ...(input.deadline !== undefined ? { deadline: input.deadline } : {}),
+        ...(input.deadlineAfter !== undefined ? { deadlineAfter: input.deadlineAfter } : {}),
       },
     },
   ),

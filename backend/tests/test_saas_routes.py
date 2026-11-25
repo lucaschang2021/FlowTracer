@@ -17,7 +17,7 @@ from app.core.config import ConfigurationError, Settings, load_settings
 from app.core.errors import AppError
 from app.db.base import Base
 from app.main import create_app
-from app.models import UserWebhookConfig
+from app.models import UserWebhookConfig, WebhookAlertDelivery
 from app.models.entities import (
     AcquisitionMode,
     Analysis,
@@ -585,26 +585,77 @@ async def test_webhook_test_delivery_success_failure_and_unconfigured(
         ok_test = await client.post("/api/v1/webhooks/test")
         after_ok = await client.get("/api/v1/webhooks/config")
 
-        cursor_at = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
-        cursor_id = uuid4()
+        window_started = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
         digest_at = datetime(2026, 11, 23, 1, 0, tzinfo=UTC)
+        backoff_until = datetime(2026, 11, 25, 14, 0, tzinfo=UTC)
         stored_cfg = session.webhook_configs[user.id]
-        stored_cfg.last_alert_cursor_at = cursor_at
-        stored_cfg.last_alert_cursor_id = cursor_id
+        stored_cfg.alert_window_started_at = window_started
         stored_cfg.last_digest_sent_at = digest_at
+        stored_cfg.alert_backoff_until = backoff_until
+        stored_cfg.consecutive_alert_failures = 4
 
         ok_test_again = await client.post("/api/v1/webhooks/test")
         assert ok_test_again.status_code == 200
-        assert stored_cfg.last_alert_cursor_at == cursor_at
-        assert stored_cfg.last_alert_cursor_id == cursor_id
+        assert stored_cfg.alert_window_started_at == window_started
         assert stored_cfg.last_digest_sent_at == digest_at
+        assert stored_cfg.alert_backoff_until is None
+        assert stored_cfg.consecutive_alert_failures == 0
 
+        stored_cfg.alert_backoff_until = backoff_until
+        stored_cfg.consecutive_alert_failures = 3
         mode["fail"] = True
         failed_test = await client.post("/api/v1/webhooks/test")
         after_fail = await client.get("/api/v1/webhooks/config")
-        assert stored_cfg.last_alert_cursor_at == cursor_at
-        assert stored_cfg.last_alert_cursor_id == cursor_id
+        assert stored_cfg.alert_window_started_at == window_started
         assert stored_cfg.last_digest_sent_at == digest_at
+        assert stored_cfg.alert_backoff_until == backoff_until
+        assert stored_cfg.consecutive_alert_failures == 3
+
+        # Disabling then re-enabling resets alert backoff & consecutive failure counters.
+        await client.put(
+            "/api/v1/webhooks/config",
+            json={
+                "provider": "slack",
+                "language": "bilingual",
+                "enabled": False,
+                "min_score": 75,
+                "daily_digest_enabled": True,
+            },
+        )
+        assert stored_cfg.alert_backoff_until == backoff_until
+        assert stored_cfg.consecutive_alert_failures == 3
+        await client.put(
+            "/api/v1/webhooks/config",
+            json={
+                "provider": "slack",
+                "language": "bilingual",
+                "enabled": True,
+                "min_score": 75,
+                "daily_digest_enabled": True,
+            },
+        )
+        assert stored_cfg.alert_backoff_until is None
+        assert stored_cfg.consecutive_alert_failures == 0
+        assert stored_cfg.alert_window_started_at == window_started
+        assert stored_cfg.last_digest_sent_at == digest_at
+
+        # Target change also resets backoff & consecutive failure counters.
+        stored_cfg.alert_backoff_until = backoff_until
+        stored_cfg.consecutive_alert_failures = 2
+        await client.put(
+            "/api/v1/webhooks/config",
+            json={
+                "provider": "discord",
+                "webhook_url": "https://discord.com/api/webhooks/123456789/rotatedsecret",
+                "language": "bilingual",
+                "enabled": True,
+                "min_score": 75,
+                "daily_digest_enabled": True,
+            },
+        )
+        assert stored_cfg.alert_backoff_until is None
+        assert stored_cfg.consecutive_alert_failures == 0
+        assert stored_cfg.last_error_code is None
 
     assert unconfigured.status_code == 404
     assert unconfigured.json()["error"]["code"] == "webhook_not_configured"
@@ -634,10 +685,11 @@ async def test_webhook_test_delivery_success_failure_and_unconfigured(
     assert seen_calls[0][1].recommendation == "act_now"
 
 
-def test_user_webhook_config_model_and_migration_0010_contract() -> None:
+def test_user_webhook_config_model_and_migrations_0010_0011_contract() -> None:
     assert "user_webhook_configs" in Base.metadata.tables
-    table = Base.metadata.tables["user_webhook_configs"]
-    expected_columns = {
+    assert "webhook_alert_deliveries" in Base.metadata.tables
+    cfg_table = Base.metadata.tables["user_webhook_configs"]
+    expected_cfg_columns = {
         "user_id",
         "provider",
         "webhook_url",
@@ -647,27 +699,98 @@ def test_user_webhook_config_model_and_migration_0010_contract() -> None:
         "daily_digest_enabled",
         "last_sent_at",
         "last_error_code",
-        "last_alert_cursor_at",
-        "last_alert_cursor_id",
         "last_digest_sent_at",
+        "alert_window_started_at",
+        "alert_backoff_until",
+        "consecutive_alert_failures",
         "created_at",
         "updated_at",
     }
-    assert expected_columns.issubset(table.columns.keys())
+    assert set(cfg_table.columns.keys()) == expected_cfg_columns
+    assert "last_alert_cursor_at" not in cfg_table.columns
+    assert "last_alert_cursor_id" not in cfg_table.columns
+    assert any(
+        constraint.name == "ck_user_webhook_configs_fail_count"
+        for constraint in cfg_table.constraints
+    )
+
+    delivery_table = Base.metadata.tables["webhook_alert_deliveries"]
+    expected_delivery_columns = {
+        "notification_id",
+        "user_id",
+        "status",
+        "attempts",
+        "next_attempt_at",
+        "claimed_at",
+        "delivered_at",
+        "last_error_code",
+        "created_at",
+        "updated_at",
+    }
+    assert set(delivery_table.columns.keys()) == expected_delivery_columns
+    assert {idx.name for idx in delivery_table.indexes} == {
+        "ix_webhook_alert_deliveries_user_status_next",
+        "ix_webhook_alert_deliveries_status_claimed",
+    }
     sample = UserWebhookConfig(
         user_id=uuid4(),
         provider="feishu",
         webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/must-never-appear",
     )
     assert "must-never-appear" not in repr(sample)
+    delivery_sample = WebhookAlertDelivery(
+        notification_id=uuid4(), user_id=uuid4(), status="claimed", attempts=1
+    )
+    assert "claimed" in repr(delivery_sample)
 
-    migration_path = BACKEND_ROOT / "alembic" / "versions" / "20261123_0010_saas_webhook_configs.py"
-    spec = importlib.util.spec_from_file_location("migration_0010", migration_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    assert module.revision == "20261123_0010"
-    assert module.down_revision == "20261006_0009"
-    assert callable(module.upgrade)
-    assert callable(module.downgrade)
+    migration_0010_path = (
+        BACKEND_ROOT / "alembic" / "versions" / "20261123_0010_saas_webhook_configs.py"
+    )
+    source_0010 = migration_0010_path.read_text(encoding="utf-8")
+    for forbidden_0011_col in (
+        "last_alert_cursor_at",
+        "last_alert_cursor_id",
+        "last_digest_sent_at",
+        "alert_window_started_at",
+        "alert_backoff_until",
+        "consecutive_alert_failures",
+    ):
+        assert forbidden_0011_col not in source_0010
+
+    spec_0010 = importlib.util.spec_from_file_location("migration_0010", migration_0010_path)
+    assert spec_0010 is not None and spec_0010.loader is not None
+    mod_0010 = importlib.util.module_from_spec(spec_0010)
+    spec_0010.loader.exec_module(mod_0010)
+    assert mod_0010.revision == "20261123_0010"
+    assert mod_0010.down_revision == "20261006_0009"
+    assert callable(mod_0010.upgrade)
+    assert callable(mod_0010.downgrade)
+
+    migration_0011_path = (
+        BACKEND_ROOT / "alembic" / "versions" / "20261125_0011_webhook_delivery_tracking.py"
+    )
+    source_0011 = migration_0011_path.read_text(encoding="utf-8")
+    for required_token in (
+        "last_digest_sent_at",
+        "alert_window_started_at",
+        "alert_backoff_until",
+        "consecutive_alert_failures",
+        "ck_user_webhook_configs_fail_count",
+        "webhook_alert_deliveries",
+        "ck_webhook_alert_deliveries_status",
+        "ck_webhook_alert_deliveries_attempts",
+        "ix_webhook_alert_deliveries_user_status_next",
+        "ix_webhook_alert_deliveries_status_claimed",
+        "refusing to drop webhook_alert_deliveries",
+    ):
+        assert required_token in source_0011
+
+    spec_0011 = importlib.util.spec_from_file_location("migration_0011", migration_0011_path)
+    assert spec_0011 is not None and spec_0011.loader is not None
+    mod_0011 = importlib.util.module_from_spec(spec_0011)
+    spec_0011.loader.exec_module(mod_0011)
+    assert mod_0011.revision == "20261125_0011"
+    assert mod_0011.down_revision == "20261123_0010"
+    assert callable(mod_0011.upgrade)
+    assert callable(mod_0011.downgrade)
     assert RadarType.POLICY.value == "policy"

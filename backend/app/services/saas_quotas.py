@@ -47,7 +47,7 @@ def _advisory_lock_key(scope: str, user_id: UUID) -> int:
     return int.from_bytes(digest, byteorder="big", signed=True)
 
 
-async def _acquire_quota_lock(session: AsyncSession, *, scope: str, user_id: UUID) -> None:
+async def acquire_quota_lock(session: AsyncSession, *, scope: str, user_id: UUID) -> None:
     """Serialize concurrent per-user quota checks via PostgreSQL advisory lock."""
     bind = getattr(session, "bind", None)
     if bind is None:
@@ -63,6 +63,9 @@ async def _acquire_quota_lock(session: AsyncSession, *, scope: str, user_id: UUI
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": _advisory_lock_key(scope, user_id)},
         )
+
+
+_acquire_quota_lock = acquire_quota_lock
 
 
 async def count_active_radars(session: AsyncSession, *, user_id: UUID) -> int:
@@ -139,7 +142,7 @@ async def enforce_radar_quota(
     limit = QuotaLimits.from_settings(settings).max_radars
     if additional <= 0 or limit <= 0:
         return
-    await _acquire_quota_lock(session, scope="radars", user_id=user_id)
+    await acquire_quota_lock(session, scope="radars", user_id=user_id)
     current = await count_active_radars(session, user_id=user_id)
     if current + additional > limit:
         raise _quota_error(resource="radars", limit=limit, current=current, requested=additional)
@@ -155,7 +158,7 @@ async def enforce_source_quota(
     limit = QuotaLimits.from_settings(settings).max_sources
     if additional <= 0 or limit <= 0:
         return
-    await _acquire_quota_lock(session, scope="sources", user_id=user_id)
+    await acquire_quota_lock(session, scope="sources", user_id=user_id)
     current = await count_active_sources(session, user_id=user_id)
     if current + additional > limit:
         raise _quota_error(resource="sources", limit=limit, current=current, requested=additional)
@@ -172,7 +175,7 @@ async def enforce_daily_analysis_quota(
     limit = QuotaLimits.from_settings(settings).daily_analyses
     if additional <= 0 or limit <= 0:
         return
-    await _acquire_quota_lock(session, scope="daily_analyses", user_id=user_id)
+    await acquire_quota_lock(session, scope="daily_analyses", user_id=user_id)
     current = await count_daily_analyses(session, user_id=user_id, now=now)
     if current + additional > limit:
         raise _quota_error(

@@ -1009,7 +1009,7 @@ describe('Wave 2 preset catalog & webhook settings endpoints', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it('serializes deadline_after in Web mode, rejects invalid windows, and strips deadlineAfter in Tauri mode', async () => {
+  it('serializes deadline_after in Web mode, rejects invalid windows, and forwards deadlineAfter in Tauri mode', async () => {
     const storage = memoryStorage();
     const seenUrls: string[] = [];
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
@@ -1082,9 +1082,8 @@ describe('Wave 2 preset catalog & webhook settings endpoints', () => {
         minScore: null,
         currency: null,
         deadline: '2026-11-30T00:00:00Z',
+        deadlineAfter: '2026-11-23T00:00:00Z',
       },
     });
-    const invokedInput = (vi.mocked(invoke).mock.calls[0]?.[1] as { input: Record<string, unknown> }).input;
-    expect('deadlineAfter' in invokedInput).toBe(false);
   });
 });

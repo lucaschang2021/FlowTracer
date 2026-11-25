@@ -184,12 +184,14 @@ async def upsert_webhook_config(
             enabled=enabled,
             min_score=min_score,
             daily_digest_enabled=daily_digest_enabled,
+            consecutive_alert_failures=0,
         )
         session.add(row)
     else:
         target_changed = row.provider != provider or (
             webhook_url is not None and row.webhook_url != webhook_url
         )
+        reenabled = not row.enabled and enabled
         row.provider = provider
         if webhook_url is not None:
             row.webhook_url = webhook_url
@@ -199,6 +201,9 @@ async def upsert_webhook_config(
         row.daily_digest_enabled = daily_digest_enabled
         if target_changed:
             row.last_error_code = None
+        if target_changed or reenabled:
+            row.alert_backoff_until = None
+            row.consecutive_alert_failures = 0
         row.updated_at = now
 
     await session.commit()
@@ -251,6 +256,8 @@ async def send_test_webhook(
     if delivery.delivered:
         row.last_sent_at = now
         row.last_error_code = None
+        row.alert_backoff_until = None
+        row.consecutive_alert_failures = 0
     else:
         row.last_error_code = (delivery.error_code or "delivery_failed")[:80]
     row.updated_at = now

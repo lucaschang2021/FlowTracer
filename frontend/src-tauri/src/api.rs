@@ -1393,7 +1393,7 @@ mod tests {
             "/api/v1/bookmarks/00000000-0000-4000-8000-000000000091" if request.method=="PATCH"=>{assert_eq!(serde_json::from_str::<Value>(&request.body).unwrap(),json!({"note":null}));let mut value=product_bookmark();value["note"]=Value::Null;json_response(200,value)},
             "/api/v1/bookmarks/00000000-0000-4000-8000-000000000091"=>{assert_eq!(request.method,"DELETE");Response{status:204,body:String::new(),headers:vec![],delay_ms:0}},
             "/api/v1/memory/search"=>{assert_eq!(request.method,"POST");let body:Value=serde_json::from_str(&request.body).unwrap();assert_eq!(body["query"],"policy");assert_eq!(body["bookmarked_only"],true);json_response(200,json!({"items":[{"analysis_id":"00000000-0000-4000-8000-000000000061","document_id":"00000000-0000-4000-8000-000000000051","radar_id":"00000000-0000-4000-8000-000000000011","title":"Policy memory","canonical_url":"https://example.com/memory","summary":"Verified summary","category":"policy","radar_score":"88.5","recommendation":"must_read","excerpt":"policy excerpt","similarity":"0.95","occurred_at":"2026-10-20T00:00:00Z","bookmarked":true}],"query":"policy","top_k":5}))},
-            path if path.starts_with("/api/v1/opportunities?")=>{assert_eq!(request.method,"GET");assert!(path.contains("radar_id=00000000-0000-4000-8000-000000000011")&&path.contains("min_score=50.5")&&path.contains("currency=USD"));json_response(200,json!({"items":[product_opportunity()],"page":1,"page_size":10,"total":1}))},
+            path if path.starts_with("/api/v1/opportunities?")=>{assert_eq!(request.method,"GET");assert!(path.contains("radar_id=00000000-0000-4000-8000-000000000011")&&path.contains("min_score=50.5")&&path.contains("currency=USD")&&path.contains("deadline=2026-12-01T00%3A00%3A00Z")&&path.contains("deadline_after=2026-11-23T00%3A00%3A00Z"));json_response(200,json!({"items":[product_opportunity()],"page":1,"page_size":10,"total":1}))},
             "/api/v1/opportunities/00000000-0000-4000-8000-000000000071"=>json_response(200,product_opportunity()),
             "/api/v1/opportunities/00000000-0000-4000-8000-000000000071/action-payload"=>json_response(200,json!({"opportunity_id":"00000000-0000-4000-8000-000000000071","payload_version":"v1","payload":{"requires_human_approval":true,"message":"<b>plain</b>"},"payload_hash":"sha256:test","generated_at":"2026-10-20T00:00:00Z"})),
             "/api/v1/notifications?page=1&page_size=10&status=unread&priority=high"=>json_response(200,json!({"items":[product_notification("intelligence",json!("00000000-0000-4000-8000-000000000061"),Value::Null,"unread")],"page":1,"page_size":10,"total":1})),
@@ -1414,5 +1414,21 @@ mod tests {
             _=>json_response(404,json!({})),
         })).await;
         let client=ApiClient::new(&origin).unwrap();client.authenticate(Operation::Login,"a@example.com".into(),"long-password".into(),None).await.unwrap();for _ in 0..3{assert_eq!(client.product_test_action_payload("00000000-0000-4000-8000-000000000071").await.err().unwrap().kind,"invalid_response");}assert_eq!(client.product_test_notifications().await.err().unwrap().kind,"invalid_response");task.abort();
+    }
+
+    #[test]
+    fn opportunity_query_validates_and_serializes_deadline_after(){
+        let path=ApiClient::product_test_opportunity_path(Some("2026-11-30T00:00:00Z"),Some("2026-11-23T00:00:00Z")).unwrap();
+        assert!(path.contains("status=active")&&path.contains("deadline=2026-11-30T00%3A00%3A00Z")&&path.contains("deadline_after=2026-11-23T00%3A00%3A00Z"));
+        let tz_ok=ApiClient::product_test_opportunity_path(Some("2026-11-25T09:00:00Z"),Some("2026-11-25T17:00:00+08:00")).unwrap();
+        assert!(tz_ok.contains("deadline_after=2026-11-25T17%3A00%3A00%2B08%3A00"));
+        assert_eq!(ApiClient::product_test_opportunity_path(Some("2026-11-30T00:00:00Z"),Some("2026-11-23T00:00:00")).err().unwrap().kind,"invalid_input");
+        assert_eq!(ApiClient::product_test_opportunity_path(Some("2026-11-23T00:00:00Z"),Some("2026-11-30T00:00:00Z")).err().unwrap().kind,"invalid_input");
+        assert_eq!(ApiClient::product_test_opportunity_path(Some("2026-11-25T08:59:59Z"),Some("2026-11-25T17:00:00+08:00")).err().unwrap().kind,"invalid_input");
+        let parsed_default=ApiClient::product_test_opportunity_json(json!({"page":1,"pageSize":10})).unwrap();
+        assert!(!parsed_default.contains("deadline_after"));
+        let parsed_with_after=ApiClient::product_test_opportunity_json(json!({"page":1,"pageSize":10,"deadlineAfter":"2026-11-23T00:00:00Z","deadline":"2026-11-30T00:00:00Z"})).unwrap();
+        assert!(parsed_with_after.contains("deadline_after=2026-11-23T00%3A00%3A00Z")&&parsed_with_after.contains("deadline=2026-11-30T00%3A00%3A00Z"));
+        assert_eq!(ApiClient::product_test_opportunity_json(json!({"page":1,"pageSize":10,"unknownField":true})).err().unwrap().kind,"invalid_input");
     }
 }

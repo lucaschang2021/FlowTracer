@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from sqlalchemy import (
     Table,
     create_engine,
     event,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -48,7 +50,14 @@ from app.models.entities import (
 )
 from app.models.evidence import AcquisitionSnapshot, SourceArtifact
 from app.models.opportunity import OpportunityItem, OpportunityScore
-from app.models.saas import UserWebhookConfig
+from app.models.saas import UserWebhookConfig, WebhookAlertDelivery
+from app.services.webhook_delivery_store import (
+    DELIVERY_CLAIMED,
+    DELIVERY_DELIVERED,
+    DELIVERY_FAILED,
+    DELIVERY_SKIPPED,
+    compute_backoff_seconds,
+)
 from app.services.webhook_dispatch import (
     AlertCandidate,
     DigestDispatchSummary,
@@ -97,9 +106,10 @@ class FakeWebhookConfig:
     daily_digest_enabled: bool = True
     last_sent_at: datetime | None = None
     last_error_code: str | None = None
-    last_alert_cursor_at: datetime | None = None
-    last_alert_cursor_id: UUID | None = None
     last_digest_sent_at: datetime | None = None
+    alert_window_started_at: datetime | None = None
+    alert_backoff_until: datetime | None = None
+    consecutive_alert_failures: int = 0
 
 
 class RecordingSender:
@@ -135,6 +145,12 @@ class _FakeResult:
 
     def all(self) -> list[Any]:
         return list(self._rows)
+
+    def scalar_one_or_none(self) -> Any:
+        if not self._rows:
+            return None
+        first = self._rows[0]
+        return first[0] if isinstance(first, tuple) else first
 
 
 class FakeAsyncSession:
@@ -514,7 +530,9 @@ async def test_dispatch_digest_for_user_gating_and_error_isolation() -> None:
     assert sender.digests[0][1].total_evaluated == 2
     assert cfg.last_sent_at == now and cfg.last_error_code is None
     assert cfg.last_digest_sent_at == now
-    assert cfg.last_alert_cursor_at is None and cfg.last_alert_cursor_id is None
+    assert cfg.alert_window_started_at is None
+    assert cfg.alert_backoff_until is None
+    assert cfg.consecutive_alert_failures == 0
 
     # WebhookError and unexpected errors are isolated.
     err_sender = RecordingSender(
@@ -553,8 +571,9 @@ async def test_session_backed_alert_dispatch_closes_read_session_before_http() -
         execute_results=[[(notif, opp_score, opp_item, rname)], []],
         events=events,
     )
+    claim_session = FakeAsyncSession(execute_results=[[(notif.id,)]], events=events)
     write_session = FakeAsyncSession(events=events)
-    factory = FakeSessionFactory([read_session, write_session])
+    factory = FakeSessionFactory([read_session, claim_session, write_session])
 
     class EventSender(RecordingSender):
         async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
@@ -569,10 +588,14 @@ async def test_session_backed_alert_dispatch_closes_read_session_before_http() -
         now=datetime(2026, 11, 23, 10, 0, tzinfo=UTC),
     )
     assert outcome.delivered is True
+    assert claim_session.committed is True
     assert write_session.committed is True
-    # Proof: read session exits BEFORE HTTP I/O; status write session opens AFTER HTTP I/O.
+    # Proof: read & claim sessions exit BEFORE HTTP I/O; finalize write opens AFTER HTTP I/O.
     assert events == [
         "session_enter",
+        "session_exit",
+        "session_enter",
+        "session_commit",
         "session_exit",
         "http_send",
         "session_enter",
@@ -646,8 +669,10 @@ async def test_session_backed_recent_alerts_and_daily_digests_sweep() -> None:
                     [ana_row],
                 ]
             ),
-            FakeAsyncSession(),
-            FakeAsyncSession(),
+            FakeAsyncSession(execute_results=[[(opp_row[0].id,)]]),  # claim opp
+            FakeAsyncSession(),  # finalize opp
+            FakeAsyncSession(execute_results=[[(ana_row[0].id,)]]),  # claim ana
+            FakeAsyncSession(),  # finalize ana
         ]
     )
     sender = RecordingSender()
@@ -658,8 +683,6 @@ async def test_session_backed_recent_alerts_and_daily_digests_sweep() -> None:
     )
     assert delivered == 2
     assert len(sender.alerts) == 2
-    assert cfg1.last_alert_cursor_id == ana_row[0].id
-    assert cfg1.last_alert_cursor_at == ana_row[0].created_at
     assert cfg1.last_digest_sent_at is None
 
     # DB failure during recent alert query returns 0 without raising.
@@ -799,6 +822,7 @@ _SQLITE_ORM_MODELS: tuple[Any, ...] = (
     OpportunityScore,
     Notification,
     UserWebhookConfig,
+    WebhookAlertDelivery,
 )
 
 
@@ -856,6 +880,13 @@ class _AsyncSqliteSession:
     def __init__(self, sync_session: Session) -> None:
         self._sync = sync_session
 
+    @property
+    def bind(self) -> Any:
+        return self._sync.get_bind()
+
+    def get_bind(self) -> Any:
+        return self._sync.get_bind()
+
     async def __aenter__(self) -> _AsyncSqliteSession:
         return self
 
@@ -867,6 +898,9 @@ class _AsyncSqliteSession:
 
     async def execute(self, statement: Any) -> Any:
         return self._sync.execute(statement)
+
+    async def scalar(self, statement: Any) -> Any:
+        return self._sync.scalar(statement)
 
     async def scalars(self, statement: Any) -> Any:
         return self._sync.scalars(statement)
@@ -1087,7 +1121,7 @@ async def test_sqlite_orm_51_notifications_with_identical_timestamps_zero_drops_
         s.commit()
 
     sender = RecordingSender()
-    # Batch 1 delivers #1..#50.
+    # Batch 1 delivers #1..#50 and anchors alert_window_started_at to cutoff.
     delivered_1 = await dispatch_recent_notification_alerts(
         factory,  # type: ignore[arg-type]
         batch_size=50,
@@ -1098,13 +1132,17 @@ async def test_sqlite_orm_51_notifications_with_identical_timestamps_zero_drops_
     with factory.sync_session() as s:
         cfg = s.get(UserWebhookConfig, user.id)
         assert cfg is not None
-        assert _utc_norm(cfg.last_alert_cursor_at) == ordered_notifs[49].created_at
-        assert cfg.last_alert_cursor_id == ordered_notifs[49].id
         assert _utc_norm(cfg.last_sent_at) == now
         assert cfg.last_error_code is None
         assert cfg.last_digest_sent_at is None
+        assert cfg.alert_window_started_at is not None
+        assert cfg.consecutive_alert_failures == 0
+        assert cfg.alert_backoff_until is None
+        rows_1 = list(s.scalars(select(WebhookAlertDelivery)).all())
+        assert len(rows_1) == 50
+        assert all(r.status == DELIVERY_DELIVERED and r.attempts == 1 for r in rows_1)
 
-    # Batch 2 runs 3 hours later with short lookback_minutes=15; cursor MUST still deliver #51!
+    # Batch 2 runs 3 hours later with short lookback_minutes=15; anchored window still delivers #51!
     later = now + timedelta(hours=3)
     delivered_2 = await dispatch_recent_notification_alerts(
         factory,  # type: ignore[arg-type]
@@ -1128,10 +1166,8 @@ async def test_sqlite_orm_51_notifications_with_identical_timestamps_zero_drops_
     assert titles == [f"Tender #{idx:02d}" for idx in range(1, 52)]
     assert len(set(titles)) == 51
     with factory.sync_session() as s:
-        cfg = s.get(UserWebhookConfig, user.id)
-        assert cfg is not None
-        assert _utc_norm(cfg.last_alert_cursor_at) == ordered_notifs[50].created_at
-        assert cfg.last_alert_cursor_id == ordered_notifs[50].id
+        d51 = s.get(WebhookAlertDelivery, ordered_notifs[50].id)
+        assert d51 is not None and d51.status == DELIVERY_DELIVERED
 
 
 async def test_sqlite_orm_test_push_and_daily_digest_never_skip_pending_alerts() -> None:
@@ -1157,12 +1193,12 @@ async def test_sqlite_orm_test_push_and_daily_digest_never_skip_pending_alerts()
                     notification_id=UUID(f"00000000-0000-4000-9000-{idx:012x}"),
                 )
             )
-        # 1. Simulate a test push updating last_sent_at far in the future (cursor stays NULL).
+        # 1. Simulate a test push updating last_sent_at far in the future.
         cfg.last_sent_at = now + timedelta(hours=2)
         s.commit()
 
     sender = RecordingSender()
-    # 2. Daily digest updates last_digest_sent_at + last_sent_at, NEVER touching alert cursor.
+    # 2. Daily digest updates last_digest_sent_at + last_sent_at, leaving alert window untouched.
     digest_time = now + timedelta(minutes=10)
     digest_summary = await dispatch_daily_digests(
         factory,  # type: ignore[arg-type]
@@ -1175,8 +1211,7 @@ async def test_sqlite_orm_test_push_and_daily_digest_never_skip_pending_alerts()
         assert cfg_after_digest is not None
         assert _utc_norm(cfg_after_digest.last_digest_sent_at) == digest_time
         assert _utc_norm(cfg_after_digest.last_sent_at) == digest_time
-        assert cfg_after_digest.last_alert_cursor_at is None
-        assert cfg_after_digest.last_alert_cursor_id is None
+        assert cfg_after_digest.alert_window_started_at is None
 
     # Re-running daily digest with no newer notifications reads last_digest_sent_at and skips.
     digest_repeat = await dispatch_daily_digests(
@@ -1186,7 +1221,7 @@ async def test_sqlite_orm_test_push_and_daily_digest_never_skip_pending_alerts()
     )
     assert digest_repeat == DigestDispatchSummary(users_checked=1, users_skipped=1)
 
-    # 3. Targeted single push on newest notification #5 must NOT advance alert batch cursor!
+    # 3. Targeted single push on newest #5 claims/delivers #5 without hiding older #1..#4.
     single_out = await dispatch_webhook_alert_by_notification_id(
         factory,  # type: ignore[arg-type]
         notifs[4].id,
@@ -1194,31 +1229,42 @@ async def test_sqlite_orm_test_push_and_daily_digest_never_skip_pending_alerts()
         now=digest_time + timedelta(minutes=6),
     )
     assert single_out.delivered is True
+    # Duplicate targeted push on #5 is cleanly blocked by atomic ledger claim.
+    dup_single = await dispatch_webhook_alert_by_notification_id(
+        factory,  # type: ignore[arg-type]
+        notifs[4].id,
+        sender=sender,
+        now=digest_time + timedelta(minutes=7),
+    )
+    assert dup_single.delivered is False and dup_single.skipped_reason == "already_claimed"
     with factory.sync_session() as s:
         cfg_after_single = s.get(UserWebhookConfig, user.id)
         assert cfg_after_single is not None
-        assert cfg_after_single.last_alert_cursor_at is None
-        assert cfg_after_single.last_alert_cursor_id is None
+        assert cfg_after_single.alert_window_started_at is None
 
-    # 4. Batch alert dispatch still delivers ALL 5 pending notifications intact!
-    sender.alerts.clear()
+    # 4. Batch dispatch delivers remaining #1..#4 intact without duplicating #5!
     delivered = await dispatch_recent_notification_alerts(
         factory,  # type: ignore[arg-type]
         sender=sender,
         now=digest_time + timedelta(minutes=10),
     )
-    assert delivered == 5
-    assert [item.title for _, item in sender.alerts] == [
-        f"Pending Notice #{i}" for i in range(1, 6)
+    assert delivered == 4
+    delivered_titles = [item.title for _, item in sender.alerts]
+    assert delivered_titles == [
+        "Pending Notice #5",
+        "Pending Notice #1",
+        "Pending Notice #2",
+        "Pending Notice #3",
+        "Pending Notice #4",
     ]
+    assert len(set(delivered_titles)) == 5
     with factory.sync_session() as s:
         cfg_final = s.get(UserWebhookConfig, user.id)
         assert cfg_final is not None
         assert _utc_norm(cfg_final.last_digest_sent_at) == digest_time
-        assert cfg_final.last_alert_cursor_id == notifs[4].id
 
 
-async def test_sqlite_orm_failure_at_item_25_halts_cursor_at_24_and_recovers_all_51() -> None:
+async def test_sqlite_orm_failure_at_item_25_halts_and_recovers_all_51() -> None:
     factory = _SqliteSessionFactory()
     base = datetime(2026, 11, 23, 8, 30, tzinfo=UTC)
     t1 = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
@@ -1244,7 +1290,6 @@ async def test_sqlite_orm_failure_at_item_25_halts_cursor_at_24_and_recovers_all
                     notification_id=UUID(f"00000000-0000-4000-a000-{idx:012x}"),
                 )
             )
-        # Place User B's notification right after User A #26 inside Batch 1 to verify isolation.
         user_b_notif = _seed_opportunity_notification(
             s,
             user_id=user_b.id,
@@ -1253,7 +1298,7 @@ async def test_sqlite_orm_failure_at_item_25_halts_cursor_at_24_and_recovers_all
             artifact_id=art_b.id,
             snapshot_id=snap_b.id,
             title="UserB Healthy #01",
-            created_at=base + timedelta(seconds=265),
+            created_at=base + timedelta(seconds=600),
             notification_id=UUID("00000000-0000-4000-b000-000000000001"),
         )
         s.commit()
@@ -1274,7 +1319,7 @@ async def test_sqlite_orm_failure_at_item_25_halts_cursor_at_24_and_recovers_all
             return await super().send_alert(target, item)
 
     sender = FlakyItem25Sender()
-    # Pass 1: User A delivers #1..#24, fails on #25, and halts; User B still succeeds.
+    # Pass 1: User A delivers #1..#24, fails on #25 -> backoff; User B delivers in round-robin!
     delivered_1 = await dispatch_recent_notification_alerts(
         factory,  # type: ignore[arg-type]
         batch_size=50,
@@ -1286,12 +1331,27 @@ async def test_sqlite_orm_failure_at_item_25_halts_cursor_at_24_and_recovers_all
     with factory.sync_session() as s:
         cfg_a = s.get(UserWebhookConfig, user_a.id)
         cfg_b = s.get(UserWebhookConfig, user_b.id)
-        assert cfg_a is not None and cfg_b is not None
-        assert _utc_norm(cfg_a.last_alert_cursor_at) == user_a_notifs[23].created_at
-        assert cfg_a.last_alert_cursor_id == user_a_notifs[23].id
+        d25 = s.get(WebhookAlertDelivery, user_a_notifs[24].id)
+        db1 = s.get(WebhookAlertDelivery, user_b_notif.id)
+        assert cfg_a is not None and cfg_b is not None and d25 is not None and db1 is not None
         assert cfg_a.last_error_code == "http_error"
-        assert cfg_b.last_alert_cursor_id == user_b_notif.id
+        assert cfg_a.consecutive_alert_failures == 1
+        assert _utc_norm(cfg_a.alert_backoff_until) == t1 + timedelta(seconds=30)
+        assert d25.status == DELIVERY_FAILED and d25.attempts == 1
+        assert db1.status == DELIVERY_DELIVERED
         assert cfg_b.last_error_code is None
+
+    # During backoff (t1 + 10s), User A is skipped with 0 wasted attempts.
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            batch_size=50,
+            sender=sender,
+            now=t1 + timedelta(seconds=10),
+        )
+        == 0
+    )
+    assert len(sender.attempted_a) == 25
 
     # Pass 2 after recovery (2h later, lookback_minutes=15): delivers #25..#51 intact.
     sender.fail_on_25 = False
@@ -1317,14 +1377,16 @@ async def test_sqlite_orm_failure_at_item_25_halts_cursor_at_24_and_recovers_all
     assert user_a_delivered == [f"UserA #{i:02d}" for i in range(1, 52)]
     with factory.sync_session() as s:
         cfg_a = s.get(UserWebhookConfig, user_a.id)
-        assert cfg_a is not None
-        assert cfg_a.last_alert_cursor_id == user_a_notifs[50].id
-        assert _utc_norm(cfg_a.last_alert_cursor_at) == user_a_notifs[50].created_at
+        d25_after = s.get(WebhookAlertDelivery, user_a_notifs[24].id)
+        assert cfg_a is not None and d25_after is not None
         assert cfg_a.last_error_code is None
+        assert cfg_a.consecutive_alert_failures == 0
+        assert cfg_a.alert_backoff_until is None
         assert _utc_norm(cfg_a.last_sent_at) == t2
+        assert d25_after.status == DELIVERY_DELIVERED and d25_after.attempts == 2
 
 
-async def test_sqlite_orm_ineligible_items_and_partial_cursor_advance_cleanly() -> None:
+async def test_sqlite_orm_ineligible_below_min_score_and_null_score_marked_skipped() -> None:
     factory = _SqliteSessionFactory()
     base = datetime(2026, 11, 23, 9, 0, tzinfo=UTC)
     now = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
@@ -1371,7 +1433,7 @@ async def test_sqlite_orm_ineligible_items_and_partial_cursor_advance_cleanly() 
         s.commit()
 
     sender = RecordingSender()
-    # Batch 1 (size 2) sees low-score + null-score: advances cursor without touching last_sent_at!
+    # Batch 1 (size 2) marks low-score + null-score skipped without touching last_sent_at.
     assert (
         await dispatch_recent_notification_alerts(
             factory,  # type: ignore[arg-type]
@@ -1383,13 +1445,15 @@ async def test_sqlite_orm_ineligible_items_and_partial_cursor_advance_cleanly() 
     )
     with factory.sync_session() as s:
         cfg = s.get(UserWebhookConfig, user.id)
-        assert cfg is not None
-        assert cfg.last_alert_cursor_id == n_null.id
-        assert _utc_norm(cfg.last_alert_cursor_at) == n_null.created_at
+        d_low = s.get(WebhookAlertDelivery, n_low.id)
+        d_null = s.get(WebhookAlertDelivery, n_null.id)
+        assert cfg is not None and d_low is not None and d_null is not None
+        assert d_low.status == DELIVERY_SKIPPED and d_null.status == DELIVERY_SKIPPED
+        assert cfg.alert_window_started_at is not None
         assert cfg.last_sent_at is None
         assert cfg.last_error_code is None
 
-    # Batch 2 delivers #3 cleanly (cursor was NOT wedged by low/null rows).
+    # Batch 2 delivers #3 cleanly (low/null skipped rows are never re-selected).
     assert (
         await dispatch_recent_notification_alerts(
             factory,  # type: ignore[arg-type]
@@ -1400,15 +1464,6 @@ async def test_sqlite_orm_ineligible_items_and_partial_cursor_advance_cleanly() 
         == 1
     )
     assert [item.title for _, item in sender.alerts] == ["High Score Notice"]
-
-    # Partial cursor branch (cursor_at set, cursor_id NULL) picks up newer notifications cleanly.
-    with factory.sync_session() as s:
-        cfg = s.get(UserWebhookConfig, user.id)
-        assert cfg is not None
-        cfg.last_alert_cursor_at = n_low.created_at
-        cfg.last_alert_cursor_id = None
-        s.commit()
-    sender.alerts.clear()
     assert (
         await dispatch_recent_notification_alerts(
             factory,  # type: ignore[arg-type]
@@ -1416,9 +1471,8 @@ async def test_sqlite_orm_ineligible_items_and_partial_cursor_advance_cleanly() 
             sender=sender,
             now=now,
         )
-        == 1
+        == 0
     )
-    assert [item.title for _, item in sender.alerts] == ["High Score Notice"]
     assert WebhookStatusPatch().to_values() == {}
     assert n_high.id is not None
 
@@ -1476,7 +1530,6 @@ async def test_sqlite_orm_delivered_false_result_fails_closed_at_item_25_and_ret
             )
 
     sender = FalseResultOn25Sender()
-    # Direct unit check: delivered=False on alert or digest returns failed outcome & error_code.
     unit_cfg = FakeWebhookConfig(user_id=user.id)
     digest_out = await dispatch_digest_for_user(
         unit_cfg, [_candidate(user_id=user.id, score=Decimal("90"))], sender=sender, now=t1
@@ -1488,7 +1541,6 @@ async def test_sqlite_orm_delivered_false_result_fails_closed_at_item_25_and_ret
     assert unit_cfg.last_digest_sent_at is None
     assert unit_cfg.last_sent_at is None
 
-    # Pass 1: #1..#24 succeed, #25 returns delivered=False (no exception) -> fails closed & halts!
     with structlog.testing.capture_logs() as cap_logs:
         delivered_1 = await dispatch_recent_notification_alerts(
             factory,  # type: ignore[arg-type]
@@ -1507,12 +1559,13 @@ async def test_sqlite_orm_delivered_false_result_fails_closed_at_item_25_and_ret
     assert FEISHU_HOOK_ID not in json.dumps(cap_logs, ensure_ascii=False)
     with factory.sync_session() as s:
         cfg = s.get(UserWebhookConfig, user.id)
-        assert cfg is not None
-        assert _utc_norm(cfg.last_alert_cursor_at) == notifs[23].created_at
-        assert cfg.last_alert_cursor_id == notifs[23].id
+        d25 = s.get(WebhookAlertDelivery, notifs[24].id)
+        assert cfg is not None and d25 is not None
         assert cfg.last_error_code == "webhook_delivery_failed"
+        assert cfg.consecutive_alert_failures == 1
+        assert _utc_norm(cfg.alert_backoff_until) == t1 + timedelta(seconds=30)
+        assert d25.status == DELIVERY_FAILED
 
-    # Pass 2 after recovery: delivers #25..#51 intact with 0 drops and 0 duplicates.
     sender.return_false_on_25 = False
     t2 = t1 + timedelta(hours=2)
     delivered_2 = await dispatch_recent_notification_alerts(
@@ -1536,7 +1589,305 @@ async def test_sqlite_orm_delivered_false_result_fails_closed_at_item_25_and_ret
     with factory.sync_session() as s:
         cfg = s.get(UserWebhookConfig, user.id)
         assert cfg is not None
-        assert _utc_norm(cfg.last_alert_cursor_at) == notifs[50].created_at
-        assert cfg.last_alert_cursor_id == notifs[50].id
         assert cfg.last_error_code is None
+        assert cfg.consecutive_alert_failures == 0
+        assert cfg.alert_backoff_until is None
         assert _utc_norm(cfg.last_sent_at) == t2
+
+
+async def test_sqlite_orm_p1b_fair_round_robin_and_exponential_backoff() -> None:
+    assert [compute_backoff_seconds(n) for n in range(1, 9)] == [
+        30,
+        60,
+        120,
+        240,
+        480,
+        960,
+        1800,
+        1800,
+    ]
+    factory = _SqliteSessionFactory()
+    base = datetime(2026, 11, 23, 8, 0, tzinfo=UTC)
+    t0 = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    with factory.sync_session() as s:
+        user_a, radar_a, src_a, art_a, snap_a, _ = _seed_user_environment(
+            s, email="backlog_a@example.com", webhook_url=FEISHU_URL
+        )
+        user_b, radar_b, src_b, art_b, snap_b, _ = _seed_user_environment(
+            s, email="healthy_b@example.com", webhook_url=WECOM_URL
+        )
+        # User A has the earliest 50 unread notifications (all failing initially).
+        for idx in range(1, 51):
+            _seed_opportunity_notification(
+                s,
+                user_id=user_a.id,
+                radar_id=radar_a.id,
+                source_id=src_a.id,
+                artifact_id=art_a.id,
+                snapshot_id=snap_a.id,
+                title=f"BacklogA #{idx:02d}",
+                created_at=base + timedelta(seconds=idx),
+                notification_id=UUID(f"00000000-0000-4000-e000-{idx:012x}"),
+            )
+        # User B has #51 (created AFTER all 50 of User A!).
+        _seed_opportunity_notification(
+            s,
+            user_id=user_b.id,
+            radar_id=radar_b.id,
+            source_id=src_b.id,
+            artifact_id=art_b.id,
+            snapshot_id=snap_b.id,
+            title="HealthyB #01",
+            created_at=base + timedelta(seconds=51),
+            notification_id=UUID("00000000-0000-4000-f000-000000000001"),
+        )
+        s.commit()
+
+    class FailingASender(RecordingSender):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_a = True
+            self.attempts_a: list[str] = []
+
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            if item.title.startswith("BacklogA"):
+                self.attempts_a.append(item.title)
+                if self.fail_a:
+                    raise WebhookError("http_error", "503", retryable=True, status_code=503)
+            return await super().send_alert(target, item)
+
+    sender = FailingASender()
+    # Round 1 (batch_size=50): A#1 fails -> enters 30s backoff; B#01 delivers IMMEDIATELY!
+    r1 = await dispatch_recent_notification_alerts(factory, batch_size=50, sender=sender, now=t0)  # type: ignore[arg-type]
+    assert r1 == 1
+    assert [item.title for _, item in sender.alerts] == ["HealthyB #01"]
+    assert sender.attempts_a == ["BacklogA #01"]
+
+    # Round 2 (t0 + 10s, inside A's 30s backoff): new HealthyB #02 delivers, 0 wasted A attempts!
+    with factory.sync_session() as s:
+        _seed_opportunity_notification(
+            s,
+            user_id=user_b.id,
+            radar_id=radar_b.id,
+            source_id=src_b.id,
+            artifact_id=art_b.id,
+            snapshot_id=snap_b.id,
+            title="HealthyB #02",
+            created_at=t0 + timedelta(seconds=5),
+            notification_id=UUID("00000000-0000-4000-f000-000000000002"),
+        )
+        s.commit()
+    r2 = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        batch_size=50,
+        sender=sender,
+        now=t0 + timedelta(seconds=10),
+    )
+    assert r2 == 1
+    assert len(sender.attempts_a) == 1
+    assert [item.title for _, item in sender.alerts] == ["HealthyB #01", "HealthyB #02"]
+
+    # Round 3 (t0 + 31s, still failing): A#1 retries and enters 60s exponential backoff!
+    t_r3 = t0 + timedelta(seconds=31)
+    r3 = await dispatch_recent_notification_alerts(factory, batch_size=50, sender=sender, now=t_r3)  # type: ignore[arg-type]
+    assert r3 == 0
+    assert sender.attempts_a == ["BacklogA #01", "BacklogA #01"]
+    with factory.sync_session() as s:
+        cfg_a = s.get(UserWebhookConfig, user_a.id)
+        assert cfg_a is not None
+        assert cfg_a.consecutive_alert_failures == 2
+        assert _utc_norm(cfg_a.alert_backoff_until) == t_r3 + timedelta(seconds=60)
+
+    # Round 4 (t_r3 + 30s, inside 60s backoff): still 0 wasted attempts for A.
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            batch_size=50,
+            sender=sender,
+            now=t_r3 + timedelta(seconds=30),
+        )
+        == 0
+    )
+    assert len(sender.attempts_a) == 2
+
+    # Round 5 (after 60s backoff elapses & A recovers): all 50 of A deliver with 0 drops/dupes!
+    sender.fail_a = False
+    t_recover = t_r3 + timedelta(seconds=61)
+    r5 = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        lookback_minutes=15,
+        batch_size=50,
+        sender=sender,
+        now=t_recover,
+    )
+    assert r5 == 50
+    delivered_a = [item.title for _, item in sender.alerts if item.title.startswith("BacklogA")]
+    assert delivered_a == [f"BacklogA #{i:02d}" for i in range(1, 51)]
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            batch_size=50,
+            sender=sender,
+            now=t_recover + timedelta(minutes=1),
+        )
+        == 0
+    )
+    with factory.sync_session() as s:
+        cfg_a = s.get(UserWebhookConfig, user_a.id)
+        assert cfg_a is not None
+        assert cfg_a.consecutive_alert_failures == 0
+        assert cfg_a.alert_backoff_until is None
+        assert cfg_a.last_error_code is None
+
+
+async def test_sqlite_orm_p1c_out_of_order_commit_overlapping_dispatch_and_stale_claim() -> None:
+    factory = _SqliteSessionFactory()
+    t_base = datetime(2026, 11, 23, 9, 55, tzinfo=UTC)
+    now = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    with factory.sync_session() as s:
+        user, radar, src, art, snap, _ = _seed_user_environment(s, email="p1c@example.com")
+        # 1. N2 (newer timestamp T+5s) becomes visible and delivers FIRST.
+        n2 = _seed_opportunity_notification(
+            s,
+            user_id=user.id,
+            radar_id=radar.id,
+            source_id=src.id,
+            artifact_id=art.id,
+            snapshot_id=snap.id,
+            title="OutOfOrder N2",
+            created_at=t_base + timedelta(seconds=5),
+            notification_id=UUID("00000000-0000-4000-1111-000000000002"),
+        )
+        s.commit()
+
+    sender = RecordingSender()
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            lookback_minutes=15,
+            sender=sender,
+            now=now,
+        )
+        == 1
+    )
+    assert [item.title for _, item in sender.alerts] == ["OutOfOrder N2"]
+
+    # Now N1 (OLDER timestamp T!) commits after N2 was already delivered.
+    with factory.sync_session() as s:
+        n1 = _seed_opportunity_notification(
+            s,
+            user_id=user.id,
+            radar_id=radar.id,
+            source_id=src.id,
+            artifact_id=art.id,
+            snapshot_id=snap.id,
+            title="OutOfOrder N1",
+            created_at=t_base,
+            notification_id=UUID("00000000-0000-4000-1111-000000000001"),
+        )
+        s.commit()
+
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            lookback_minutes=15,
+            sender=sender,
+            now=now + timedelta(minutes=30),
+        )
+        == 1
+    )
+    assert [item.title for _, item in sender.alerts] == ["OutOfOrder N2", "OutOfOrder N1"]
+    assert n1.id != n2.id
+
+    # 2. Overlapping concurrent dispatchers deliver 10 notifications exactly once (0 duplicates!).
+    with factory.sync_session() as s:
+        for idx in range(1, 11):
+            _seed_opportunity_notification(
+                s,
+                user_id=user.id,
+                radar_id=radar.id,
+                source_id=src.id,
+                artifact_id=art.id,
+                snapshot_id=snap.id,
+                title=f"Concurrent #{idx:02d}",
+                created_at=now + timedelta(minutes=31, seconds=idx),
+                notification_id=UUID(f"00000000-0000-4000-2222-{idx:012x}"),
+            )
+        s.commit()
+
+    class SlowSender(RecordingSender):
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            await asyncio.sleep(0.01)
+            return await super().send_alert(target, item)
+
+    slow_sender = SlowSender()
+    t_conc = now + timedelta(minutes=32)
+    counts = await asyncio.gather(
+        dispatch_recent_notification_alerts(factory, sender=slow_sender, now=t_conc),  # type: ignore[arg-type]
+        dispatch_recent_notification_alerts(factory, sender=slow_sender, now=t_conc),  # type: ignore[arg-type]
+        dispatch_recent_notification_alerts(factory, sender=slow_sender, now=t_conc),  # type: ignore[arg-type]
+    )
+    assert sum(counts) == 10
+    conc_titles = [item.title for _, item in slow_sender.alerts]
+    assert len(conc_titles) == 10 and len(set(conc_titles)) == 10
+
+    # 3. Stale 'claimed' lease (> stale_claim_seconds) is reclaimed; fresh 'claimed' is preserved.
+    t_stale = now + timedelta(minutes=45)
+    with factory.sync_session() as s:
+        s_stale = _seed_opportunity_notification(
+            s,
+            user_id=user.id,
+            radar_id=radar.id,
+            source_id=src.id,
+            artifact_id=art.id,
+            snapshot_id=snap.id,
+            title="Stale Claimed Notice",
+            created_at=t_stale - timedelta(minutes=10),
+            notification_id=UUID("00000000-0000-4000-3333-000000000001"),
+        )
+        s_fresh = _seed_opportunity_notification(
+            s,
+            user_id=user.id,
+            radar_id=radar.id,
+            source_id=src.id,
+            artifact_id=art.id,
+            snapshot_id=snap.id,
+            title="Fresh Claimed Notice",
+            created_at=t_stale - timedelta(minutes=2),
+            notification_id=UUID("00000000-0000-4000-3333-000000000002"),
+        )
+        s.add_all(
+            [
+                WebhookAlertDelivery(
+                    notification_id=s_stale.id,
+                    user_id=user.id,
+                    status=DELIVERY_CLAIMED,
+                    attempts=1,
+                    claimed_at=t_stale - timedelta(seconds=400),
+                ),
+                WebhookAlertDelivery(
+                    notification_id=s_fresh.id,
+                    user_id=user.id,
+                    status=DELIVERY_CLAIMED,
+                    attempts=1,
+                    claimed_at=t_stale - timedelta(seconds=60),
+                ),
+            ]
+        )
+        s.commit()
+
+    reclaim_sender = RecordingSender()
+    reclaimed_count = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        sender=reclaim_sender,
+        now=t_stale,
+        stale_claim_seconds=300,
+    )
+    assert reclaimed_count == 1
+    assert [item.title for _, item in reclaim_sender.alerts] == ["Stale Claimed Notice"]
+    with factory.sync_session() as s:
+        row_stale = s.get(WebhookAlertDelivery, s_stale.id)
+        row_fresh = s.get(WebhookAlertDelivery, s_fresh.id)
+        assert row_stale is not None and row_fresh is not None
+        assert row_stale.status == DELIVERY_DELIVERED and row_stale.attempts == 2
+        assert row_fresh.status == DELIVERY_CLAIMED and row_fresh.attempts == 1

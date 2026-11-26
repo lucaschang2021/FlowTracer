@@ -7,6 +7,16 @@ Successor migration to published 20261123_0010 so existing databases at 0010
 upgrade cleanly without mutating historical migration state. Adds per-user
 digest/window/backoff columns on ``user_webhook_configs`` and creates
 ``webhook_alert_deliveries`` for identity-based delivery tracking.
+
+Upgrade cutover rule (0010 -> 0011):
+- Existing configs with ``last_sent_at IS NOT NULL`` backfill
+  ``alert_window_started_at = last_sent_at`` so already-sent unread alerts
+  (``created_at <= last_sent_at``) are never replayed when the per-notification
+  delivery ledger starts empty, while unsent unread alerts and new post-upgrade
+  notifications (``created_at > last_sent_at``) are delivered normally.
+- Configs with ``last_sent_at IS NULL`` keep ``alert_window_started_at = NULL``
+  and use the initial lookback window until anchored on first alert dispatch.
+
 Downgrade refuses if any delivery tracking rows exist.
 """
 
@@ -30,6 +40,13 @@ def upgrade() -> None:
     op.add_column(
         "user_webhook_configs",
         sa.Column("alert_window_started_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.execute(
+        sa.text(
+            "UPDATE user_webhook_configs "
+            "SET alert_window_started_at = last_sent_at "
+            "WHERE last_sent_at IS NOT NULL AND alert_window_started_at IS NULL"
+        )
     )
     op.add_column(
         "user_webhook_configs",

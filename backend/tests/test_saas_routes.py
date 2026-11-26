@@ -781,6 +781,7 @@ def test_user_webhook_config_model_and_migrations_0010_0011_contract() -> None:
         "ck_webhook_alert_deliveries_attempts",
         "ix_webhook_alert_deliveries_user_status_next",
         "ix_webhook_alert_deliveries_status_claimed",
+        "SET alert_window_started_at = last_sent_at",
         "refusing to drop webhook_alert_deliveries",
     ):
         assert required_token in source_0011

@@ -56,7 +56,11 @@ from app.services.webhook_delivery_store import (
     DELIVERY_DELIVERED,
     DELIVERY_FAILED,
     DELIVERY_SKIPPED,
+    claim_alert_delivery,
     compute_backoff_seconds,
+    mark_delivery_failed,
+    mark_delivery_skipped,
+    mark_delivery_succeeded,
 )
 from app.services.webhook_dispatch import (
     AlertCandidate,
@@ -571,8 +575,12 @@ async def test_session_backed_alert_dispatch_closes_read_session_before_http() -
         execute_results=[[(notif, opp_score, opp_item, rname)], []],
         events=events,
     )
-    claim_session = FakeAsyncSession(execute_results=[[(notif.id,)]], events=events)
-    write_session = FakeAsyncSession(events=events)
+    claim_session = FakeAsyncSession(
+        objects={(UserWebhookConfig, uid): cfg},
+        execute_results=[[(1,)]],
+        events=events,
+    )
+    write_session = FakeAsyncSession(execute_results=[[(notif.id,)], [(uid,)]], events=events)
     factory = FakeSessionFactory([read_session, claim_session, write_session])
 
     class EventSender(RecordingSender):
@@ -662,17 +670,21 @@ async def test_session_backed_recent_alerts_and_daily_digests_sweep() -> None:
             FakeAsyncSession(
                 execute_results=[
                     [
-                        (opp_row[0].id, opp_row[0].user_id, opp_row[0].created_at, cfg1),
-                        (ana_row[0].id, ana_row[0].user_id, ana_row[0].created_at, cfg1),
+                        (opp_row[0].id, opp_row[0].user_id, opp_row[0].created_at),
+                        (ana_row[0].id, ana_row[0].user_id, ana_row[0].created_at),
                     ],
                     [opp_row],
                     [ana_row],
                 ]
             ),
-            FakeAsyncSession(execute_results=[[(opp_row[0].id,)]]),  # claim opp
-            FakeAsyncSession(),  # finalize opp
-            FakeAsyncSession(execute_results=[[(ana_row[0].id,)]]),  # claim ana
-            FakeAsyncSession(),  # finalize ana
+            FakeAsyncSession(
+                objects={(UserWebhookConfig, uid1): cfg1}, execute_results=[[(1,)]]
+            ),  # claim opp
+            FakeAsyncSession(execute_results=[[(opp_row[0].id,)], [(uid1,)]]),  # finalize opp
+            FakeAsyncSession(
+                objects={(UserWebhookConfig, uid1): cfg1}, execute_results=[[(1,)]]
+            ),  # claim ana
+            FakeAsyncSession(execute_results=[[(ana_row[0].id,)], [(uid1,)]]),  # finalize ana
         ]
     )
     sender = RecordingSender()
@@ -695,10 +707,19 @@ async def test_session_backed_recent_alerts_and_daily_digests_sweep() -> None:
     digest_factory = FakeSessionFactory(
         [
             FakeAsyncSession(scalar_results=[[cfg1, cfg2, cfg3]]),
-            FakeAsyncSession(scalar_results=[[opp_row[0].id]], execute_results=[[opp_row], []]),
-            FakeAsyncSession(),  # status persist for user1
-            FakeAsyncSession(scalar_results=[[]]),  # user2 has no items
-            FakeAsyncSession(raise_on_execute=RuntimeError("user3 query failed")),
+            FakeAsyncSession(
+                objects={(UserWebhookConfig, uid1): cfg1},
+                scalar_results=[[opp_row[0].id]],
+                execute_results=[[opp_row], []],
+            ),
+            FakeAsyncSession(execute_results=[[(uid1,)]]),  # fenced status persist for user1
+            FakeAsyncSession(
+                objects={(UserWebhookConfig, uid2): cfg2}, scalar_results=[[]]
+            ),  # user2 has no items
+            FakeAsyncSession(
+                objects={(UserWebhookConfig, uid3): cfg3},
+                raise_on_execute=RuntimeError("user3 query failed"),
+            ),
         ]
     )
     digest_sender = RecordingSender()
@@ -715,9 +736,11 @@ async def test_session_backed_recent_alerts_and_daily_digests_sweep() -> None:
 
     # Empty digest configs returns all zeros.
     none_factory = FakeSessionFactory([FakeAsyncSession(scalar_results=[[]])])
-    assert (
-        await dispatch_daily_digests(none_factory, sender=digest_sender) == DigestDispatchSummary()
-    )  # type: ignore[arg-type]
+    empty_summary = await dispatch_daily_digests(
+        none_factory,  # type: ignore[arg-type]
+        sender=digest_sender,
+    )
+    assert empty_summary == DigestDispatchSummary()
 
 
 def test_celery_notification_and_daily_digest_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1891,3 +1914,526 @@ async def test_sqlite_orm_p1c_out_of_order_commit_overlapping_dispatch_and_stale
         assert row_stale is not None and row_fresh is not None
         assert row_stale.status == DELIVERY_DELIVERED and row_stale.attempts == 2
         assert row_fresh.status == DELIVERY_CLAIMED and row_fresh.attempts == 1
+
+
+async def test_sqlite_orm_wave6_p1_1_slow_batch_per_claim_clock_and_stale_claim_fencing() -> None:
+    factory = _SqliteSessionFactory()
+    t0 = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    base = t0 - timedelta(minutes=30)
+    notifs: list[Notification] = []
+    with factory.sync_session() as s:
+        user, radar, src, art, snap, _ = _seed_user_environment(s, email="slow39@example.com")
+        for idx in range(1, 40):
+            notifs.append(
+                _seed_opportunity_notification(
+                    s,
+                    user_id=user.id,
+                    radar_id=radar.id,
+                    source_id=src.id,
+                    artifact_id=art.id,
+                    snapshot_id=snap.id,
+                    title=f"SlowBatch #{idx:02d}",
+                    created_at=base + timedelta(seconds=idx),
+                    notification_id=UUID(f"00000000-0000-4000-4444-{idx:012x}"),
+                )
+            )
+        s.commit()
+
+    current = [t0]
+    overlap_results: list[int] = []
+
+    def clock() -> datetime:
+        return current[0]
+
+    class SlowClockSender(RecordingSender):
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            # Right when #39 is claimed at T0 + 304s (> 300s from batch start T0) and in-flight,
+            # launch an overlapping dispatcher with stale_claim_seconds=300.
+            if item.title == "SlowBatch #39" and not overlap_results:
+                overlap_results.append(
+                    await dispatch_recent_notification_alerts(
+                        factory,  # type: ignore[arg-type]
+                        batch_size=50,
+                        sender=self,
+                        clock=clock,
+                        stale_claim_seconds=300,
+                    )
+                )
+            current[0] += timedelta(seconds=8)
+            return await super().send_alert(target, item)
+
+    sender = SlowClockSender()
+    delivered = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        batch_size=50,
+        sender=sender,
+        clock=clock,
+        stale_claim_seconds=300,
+    )
+    assert delivered == 39
+    assert overlap_results == [0]
+    titles = [item.title for _, item in sender.alerts]
+    assert len(titles) == 39 and len(set(titles)) == 39
+    assert titles == [f"SlowBatch #{i:02d}" for i in range(1, 40)]
+    with factory.sync_session() as s:
+        d39 = s.get(WebhookAlertDelivery, notifs[38].id)
+        assert d39 is not None
+        assert _utc_norm(d39.claimed_at) == t0 + timedelta(seconds=38 * 8)
+        assert _utc_norm(d39.delivered_at) == t0 + timedelta(seconds=39 * 8)
+        assert d39.attempts == 1
+
+    # Part 2: Expired worker calling mark_delivery_failed/succeeded/skipped after newer reclaim
+    # CANNOT overwrite 'delivered' or mutate user_webhook_configs.
+    t1 = t0 + timedelta(hours=1)
+    with factory.sync_session() as s:
+        n_stale = _seed_opportunity_notification(
+            s,
+            user_id=user.id,
+            radar_id=radar.id,
+            source_id=src.id,
+            artifact_id=art.id,
+            snapshot_id=snap.id,
+            title="Stale Fence Notice",
+            created_at=t1 - timedelta(minutes=1),
+            notification_id=UUID("00000000-0000-4000-4444-000000000099"),
+        )
+        s.commit()
+
+    claim1 = await claim_alert_delivery(
+        factory,  # type: ignore[arg-type]
+        notification_id=n_stale.id,
+        user_id=user.id,
+        now_utc=t1,
+        stale_claim_seconds=300,
+    )
+    assert claim1 is not None and claim1.attempts == 1
+    assert FEISHU_HOOK_ID not in repr(claim1) and "open.feishu.cn" not in repr(claim1)
+    claim2 = await claim_alert_delivery(
+        factory,  # type: ignore[arg-type]
+        notification_id=n_stale.id,
+        user_id=user.id,
+        now_utc=t1 + timedelta(seconds=305),
+        stale_claim_seconds=300,
+    )
+    assert claim2 is not None and claim2.attempts == 2
+    # While claim2 is still in-flight (status='claimed'), stale claim1 cannot finalize or clobber.
+    assert (
+        await mark_delivery_failed(
+            factory,  # type: ignore[arg-type]
+            claim=claim1,
+            error_code="inflight_stale_fail",
+            now_utc=t1 + timedelta(seconds=305, milliseconds=500),
+        )
+        is None
+    )
+    assert (
+        await mark_delivery_succeeded(
+            factory,  # type: ignore[arg-type]
+            claim=claim1,
+            now_utc=t1 + timedelta(seconds=305, milliseconds=600),
+        )
+        is False
+    )
+    with factory.sync_session() as s:
+        mid = s.get(WebhookAlertDelivery, n_stale.id)
+        assert mid is not None and mid.status == DELIVERY_CLAIMED and mid.attempts == 2
+        assert _utc_norm(mid.claimed_at) == t1 + timedelta(seconds=305)
+    assert (
+        await mark_delivery_succeeded(
+            factory,  # type: ignore[arg-type]
+            claim=claim2,
+            now_utc=t1 + timedelta(seconds=306),
+        )
+        is True
+    )
+
+    with structlog.testing.capture_logs() as cap_logs:
+        fail_res = await mark_delivery_failed(
+            factory,  # type: ignore[arg-type]
+            claim=claim1,
+            error_code="late_timeout",
+            now_utc=t1 + timedelta(seconds=310),
+        )
+        succ_res = await mark_delivery_succeeded(
+            factory,  # type: ignore[arg-type]
+            claim=claim1,
+            now_utc=t1 + timedelta(seconds=311),
+        )
+        skip_res = await mark_delivery_skipped(
+            factory,  # type: ignore[arg-type]
+            claim=claim1,
+            now_utc=t1 + timedelta(seconds=312),
+        )
+    assert fail_res is None and succ_res is False and skip_res is False
+    stale_logs = [e for e in cap_logs if e.get("event") == "webhook_delivery_stale_claim_ignored"]
+    assert len(stale_logs) == 3
+    with factory.sync_session() as s:
+        row = s.get(WebhookAlertDelivery, n_stale.id)
+        cfg = s.get(UserWebhookConfig, user.id)
+        assert row is not None and cfg is not None
+        assert row.status == DELIVERY_DELIVERED and row.attempts == 2
+        assert _utc_norm(row.delivered_at) == t1 + timedelta(seconds=306)
+        assert row.last_error_code is None
+        assert _utc_norm(cfg.last_sent_at) == t1 + timedelta(seconds=306)
+        assert cfg.last_error_code is None
+        assert cfg.consecutive_alert_failures == 0
+        assert cfg.alert_backoff_until is None
+
+
+async def test_sqlite_orm_wave6_p1_2_mid_batch_disable_delete_rotation_and_digest_fencing() -> None:
+    factory = _SqliteSessionFactory()
+    now = datetime(2026, 11, 26, 11, 0, tzinfo=UTC)
+    base = now - timedelta(minutes=10)
+    with factory.sync_session() as s:
+        u_dis, r_dis, s_dis, a_dis, sn_dis, _ = _seed_user_environment(
+            s, email="dis@example.com", webhook_url=FEISHU_URL
+        )
+        u_del, r_del, s_del, a_del, sn_del, _ = _seed_user_environment(
+            s, email="del@example.com", webhook_url=FEISHU_URL
+        )
+        u_rot_ok, r_ro, s_ro, a_ro, sn_ro, _ = _seed_user_environment(
+            s, email="rotok@example.com", webhook_url=FEISHU_URL
+        )
+        u_rot_fail, r_rf, s_rf, a_rf, sn_rf, _ = _seed_user_environment(
+            s, email="rotfail@example.com", webhook_url=FEISHU_URL
+        )
+        n_dis1 = _seed_opportunity_notification(
+            s,
+            user_id=u_dis.id,
+            radar_id=r_dis.id,
+            source_id=s_dis.id,
+            artifact_id=a_dis.id,
+            snapshot_id=sn_dis.id,
+            title="DIS #1",
+            created_at=base + timedelta(seconds=1),
+        )
+        n_dis2 = _seed_opportunity_notification(
+            s,
+            user_id=u_dis.id,
+            radar_id=r_dis.id,
+            source_id=s_dis.id,
+            artifact_id=a_dis.id,
+            snapshot_id=sn_dis.id,
+            title="DIS #2",
+            created_at=base + timedelta(seconds=2),
+        )
+        n_del1 = _seed_opportunity_notification(
+            s,
+            user_id=u_del.id,
+            radar_id=r_del.id,
+            source_id=s_del.id,
+            artifact_id=a_del.id,
+            snapshot_id=sn_del.id,
+            title="DEL #1",
+            created_at=base + timedelta(seconds=3),
+        )
+        n_del2 = _seed_opportunity_notification(
+            s,
+            user_id=u_del.id,
+            radar_id=r_del.id,
+            source_id=s_del.id,
+            artifact_id=a_del.id,
+            snapshot_id=sn_del.id,
+            title="DEL #2",
+            created_at=base + timedelta(seconds=4),
+        )
+        _seed_opportunity_notification(
+            s,
+            user_id=u_rot_ok.id,
+            radar_id=r_ro.id,
+            source_id=s_ro.id,
+            artifact_id=a_ro.id,
+            snapshot_id=sn_ro.id,
+            title="ROTOK #1",
+            created_at=base + timedelta(seconds=5),
+        )
+        _seed_opportunity_notification(
+            s,
+            user_id=u_rot_ok.id,
+            radar_id=r_ro.id,
+            source_id=s_ro.id,
+            artifact_id=a_ro.id,
+            snapshot_id=sn_ro.id,
+            title="ROTOK #2",
+            created_at=base + timedelta(seconds=6),
+        )
+        n_rf1 = _seed_opportunity_notification(
+            s,
+            user_id=u_rot_fail.id,
+            radar_id=r_rf.id,
+            source_id=s_rf.id,
+            artifact_id=a_rf.id,
+            snapshot_id=sn_rf.id,
+            title="ROTFAIL #1",
+            created_at=base + timedelta(seconds=7),
+        )
+        _seed_opportunity_notification(
+            s,
+            user_id=u_rot_fail.id,
+            radar_id=r_rf.id,
+            source_id=s_rf.id,
+            artifact_id=a_rf.id,
+            snapshot_id=sn_rf.id,
+            title="ROTFAIL #2",
+            created_at=base + timedelta(seconds=8),
+        )
+        s.commit()
+
+    class MutatingConfigSender(RecordingSender):
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            if item.title == "DIS #1":
+                with factory.sync_session() as s:
+                    cfg = s.get(UserWebhookConfig, u_dis.id)
+                    assert cfg is not None
+                    cfg.enabled = False
+                    cfg.last_error_code = "user_disabled"
+                    s.commit()
+            elif item.title == "DEL #1":
+                with factory.sync_session() as s:
+                    cfg = s.get(UserWebhookConfig, u_del.id)
+                    assert cfg is not None
+                    s.delete(cfg)
+                    s.commit()
+            elif item.title == "ROTOK #1":
+                with factory.sync_session() as s:
+                    cfg = s.get(UserWebhookConfig, u_rot_ok.id)
+                    assert cfg is not None
+                    cfg.provider = "wecom"
+                    cfg.webhook_url = WECOM_URL
+                    cfg.last_sent_at = None
+                    cfg.last_error_code = "fresh_rotated"
+                    s.commit()
+            elif item.title == "ROTOK #2":
+                # ROTOK #1's fenced writeback must NOT have overwritten the rotated config!
+                with factory.sync_session() as s:
+                    cfg = s.get(UserWebhookConfig, u_rot_ok.id)
+                    assert cfg is not None
+                    assert cfg.last_sent_at is None
+                    assert cfg.last_error_code == "fresh_rotated"
+            elif item.title == "ROTFAIL #1" and target.url == FEISHU_URL:
+                with factory.sync_session() as s:
+                    cfg = s.get(UserWebhookConfig, u_rot_fail.id)
+                    assert cfg is not None
+                    cfg.provider = "wecom"
+                    cfg.webhook_url = WECOM_URL
+                    cfg.consecutive_alert_failures = 0
+                    cfg.alert_backoff_until = None
+                    cfg.last_error_code = None
+                    s.commit()
+                raise WebhookError("http_error", "old url 502", retryable=True, status_code=502)
+            return await super().send_alert(target, item)
+
+    sender = MutatingConfigSender()
+    delivered = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        batch_size=50,
+        sender=sender,
+        now=now,
+    )
+    # DIS #1, DEL #1, ROTOK #1 (old), ROTOK #2 (new), ROTFAIL #2 (new) -> 5 delivered!
+    assert delivered == 5
+    sent_pairs = [(target.url, item.title) for target, item in sender.alerts]
+    assert (FEISHU_URL, "DIS #1") in sent_pairs
+    assert all(title != "DIS #2" for _, title in sent_pairs)
+    assert (FEISHU_URL, "DEL #1") in sent_pairs
+    assert all(title != "DEL #2" for _, title in sent_pairs)
+    assert (FEISHU_URL, "ROTOK #1") in sent_pairs
+    assert (WECOM_URL, "ROTOK #2") in sent_pairs
+    assert (FEISHU_URL, "ROTOK #2") not in sent_pairs
+    assert (WECOM_URL, "ROTFAIL #2") in sent_pairs
+    assert (FEISHU_URL, "ROTFAIL #2") not in sent_pairs
+
+    with factory.sync_session() as s:
+        cfg_dis = s.get(UserWebhookConfig, u_dis.id)
+        cfg_del = s.get(UserWebhookConfig, u_del.id)
+        cfg_rf = s.get(UserWebhookConfig, u_rot_fail.id)
+        assert cfg_dis is not None
+        assert cfg_dis.enabled is False and cfg_dis.last_error_code == "user_disabled"
+        assert cfg_dis.last_sent_at is None
+        assert s.get(WebhookAlertDelivery, n_dis1.id) is not None
+        assert s.get(WebhookAlertDelivery, n_dis2.id) is None
+        assert cfg_del is None
+        assert s.get(WebhookAlertDelivery, n_del1.id) is not None
+        assert s.get(WebhookAlertDelivery, n_del2.id) is None
+        assert cfg_rf is not None
+        assert cfg_rf.provider == "wecom" and cfg_rf.webhook_url == WECOM_URL
+        assert cfg_rf.consecutive_alert_failures == 0
+        assert cfg_rf.alert_backoff_until is None
+        assert cfg_rf.last_error_code is None
+        d_rf1 = s.get(WebhookAlertDelivery, n_rf1.id)
+        assert d_rf1 is not None and d_rf1.status == DELIVERY_FAILED
+        assert _utc_norm(d_rf1.next_attempt_at) == now
+
+    # Next pass immediately retries ROTFAIL #1 on the rotated WECOM_URL (0 drops)!
+    delivered_retry = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        batch_size=50,
+        sender=sender,
+        now=now,
+    )
+    assert delivered_retry == 1
+    assert (WECOM_URL, "ROTFAIL #1") in [(t.url, i.title) for t, i in sender.alerts]
+
+    # Daily digest mid-sweep disable + mid-flight rotation fencing:
+    digest_factory = _SqliteSessionFactory()
+    with digest_factory.sync_session() as s:
+        # Use deterministic UUID ordering so u_first runs before u_second in order_by(user_id ASC).
+        u1, r1, s1, a1, sn1, c1 = _seed_user_environment(
+            s, email="dig1@example.com", webhook_url=FEISHU_URL
+        )
+        u2, r2, s2, a2, sn2, c2 = _seed_user_environment(
+            s, email="dig2@example.com", webhook_url=FEISHU_URL
+        )
+        first_uid, second_uid = (u1.id, u2.id) if str(u1.id) < str(u2.id) else (u2.id, u1.id)
+        for u, r, src_i, art_i, snap_i, tag in (
+            (u1, r1, s1, a1, sn1, "U1"),
+            (u2, r2, s2, a2, sn2, "U2"),
+        ):
+            _seed_opportunity_notification(
+                s,
+                user_id=u.id,
+                radar_id=r.id,
+                source_id=src_i.id,
+                artifact_id=art_i.id,
+                snapshot_id=snap_i.id,
+                title=f"Digest {tag}",
+                created_at=base + timedelta(seconds=10),
+            )
+        assert c1.enabled and c2.enabled
+        s.commit()
+
+    class MutatingDigestSender(RecordingSender):
+        async def send_daily_digest(
+            self, target: WebhookTarget, digest: DailyDigest
+        ) -> WebhookDeliveryResult:
+            with digest_factory.sync_session() as s:
+                cfg_first = s.get(UserWebhookConfig, first_uid)
+                cfg_second = s.get(UserWebhookConfig, second_uid)
+                assert cfg_first is not None and cfg_second is not None
+                # Rotate first user's URL mid-flight & disable second user's digest before it runs!
+                cfg_first.provider = "wecom"
+                cfg_first.webhook_url = WECOM_URL
+                cfg_first.last_digest_sent_at = None
+                cfg_second.daily_digest_enabled = False
+                s.commit()
+            return await super().send_daily_digest(target, digest)
+
+    dig_sender = MutatingDigestSender()
+    summary = await dispatch_daily_digests(
+        digest_factory,  # type: ignore[arg-type]
+        sender=dig_sender,
+        now=now,
+    )
+    assert summary == DigestDispatchSummary(users_checked=2, digests_sent=1, users_skipped=1)
+    assert len(dig_sender.digests) == 1
+    with digest_factory.sync_session() as s:
+        c_first = s.get(UserWebhookConfig, first_uid)
+        assert c_first is not None
+        # Old FEISHU digest writeback MUST NOT stamp last_digest_sent_at on rotated WECOM config!
+        assert c_first.webhook_url == WECOM_URL
+        assert c_first.last_digest_sent_at is None
+
+
+async def test_sqlite_orm_wave6_p2_upgrade_cutover_zero_replay_of_already_sent_unread() -> None:
+    factory = _SqliteSessionFactory()
+    t_last = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    now = t_last + timedelta(minutes=30)
+    with factory.sync_session() as s:
+        u_upg, r_u, s_u, a_u, sn_u, cfg_upg = _seed_user_environment(
+            s, email="upgraded@example.com", webhook_url=FEISHU_URL
+        )
+        # Simulate 0010 -> 0011 backfill: alert_window_started_at = last_sent_at = T_last.
+        cfg_upg.last_sent_at = t_last
+        cfg_upg.alert_window_started_at = t_last
+
+        _seed_opportunity_notification(
+            s,
+            user_id=u_upg.id,
+            radar_id=r_u.id,
+            source_id=s_u.id,
+            artifact_id=a_u.id,
+            snapshot_id=sn_u.id,
+            title="Already Sent Before",
+            created_at=t_last - timedelta(minutes=10),
+        )
+        _seed_opportunity_notification(
+            s,
+            user_id=u_upg.id,
+            radar_id=r_u.id,
+            source_id=s_u.id,
+            artifact_id=a_u.id,
+            snapshot_id=sn_u.id,
+            title="Already Sent Exact Boundary",
+            created_at=t_last,
+        )
+        _seed_opportunity_notification(
+            s,
+            user_id=u_upg.id,
+            radar_id=r_u.id,
+            source_id=s_u.id,
+            artifact_id=a_u.id,
+            snapshot_id=sn_u.id,
+            title="Unsent Unread Pre-Upgrade",
+            created_at=t_last + timedelta(minutes=5),
+        )
+        _seed_opportunity_notification(
+            s,
+            user_id=u_upg.id,
+            radar_id=r_u.id,
+            source_id=s_u.id,
+            artifact_id=a_u.id,
+            snapshot_id=sn_u.id,
+            title="New Post-Upgrade Notice",
+            created_at=t_last + timedelta(minutes=20),
+        )
+
+        # Also verify a brand-new 0011 config (alert_window_started_at=None, even with test push
+        # last_sent_at set!) still delivers exact-boundary cutoff notifications without dropping.
+        u_new, r_n, s_n, a_n, sn_n, cfg_new = _seed_user_environment(
+            s, email="brandnew@example.com", webhook_url=WECOM_URL
+        )
+        cfg_new.last_sent_at = now
+        cfg_new.alert_window_started_at = None
+        cutoff = now - timedelta(minutes=60)
+        _seed_opportunity_notification(
+            s,
+            user_id=u_new.id,
+            radar_id=r_n.id,
+            source_id=s_n.id,
+            artifact_id=a_n.id,
+            snapshot_id=sn_n.id,
+            title="New Config Exact Cutoff",
+            created_at=cutoff,
+        )
+        s.commit()
+
+    sender = RecordingSender()
+    delivered = await dispatch_recent_notification_alerts(
+        factory,  # type: ignore[arg-type]
+        lookback_minutes=60,
+        batch_size=50,
+        sender=sender,
+        now=now,
+    )
+    assert delivered == 3
+    upg_titles = [item.title for target, item in sender.alerts if target.url == FEISHU_URL]
+    new_titles = [item.title for target, item in sender.alerts if target.url == WECOM_URL]
+    assert upg_titles == ["Unsent Unread Pre-Upgrade", "New Post-Upgrade Notice"]
+    assert new_titles == ["New Config Exact Cutoff"]
+    # Second sweep produces 0 duplicates/replays.
+    assert (
+        await dispatch_recent_notification_alerts(
+            factory,  # type: ignore[arg-type]
+            lookback_minutes=1440,
+            batch_size=50,
+            sender=sender,
+            now=now + timedelta(minutes=5),
+        )
+        == 0
+    )
+    with factory.sync_session() as s:
+        c_upg = s.get(UserWebhookConfig, u_upg.id)
+        c_new = s.get(UserWebhookConfig, u_new.id)
+        assert c_upg is not None and c_new is not None
+        assert _utc_norm(c_upg.alert_window_started_at) == t_last
+        assert _utc_norm(c_new.alert_window_started_at) == cutoff - timedelta(microseconds=1)

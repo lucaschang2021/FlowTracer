@@ -4,9 +4,10 @@ Requires ``TEST_DATABASE_URL`` pointing at an isolated PostgreSQL test database
 whose name contains ``_test`` (matching ``test_opportunity.py`` / ``test_resources.py``).
 
 Covers:
-1. P1-A: Upgrade from published ``20261123_0010`` to ``20261125_0011`` preserving data,
-   non-empty ``webhook_alert_deliveries`` downgrade guard, clean downgrade/re-upgrade,
-   and ``alembic check``.
+1. P1-A + P2: Upgrade from published ``20261123_0010`` to ``20261125_0011`` preserving data,
+   cutover backfill ``alert_window_started_at = last_sent_at`` (zero replay of already-sent unread
+   alerts while delivering unsent unread & new alerts), non-empty ``webhook_alert_deliveries``
+   downgrade guard, clean downgrade/re-upgrade, and ``alembic check``.
 2. P1-1 / P2-1 / P2-2 / P2-3: Preset first-apply (5 radars, 14 sources, 19 bindings),
    idempotent re-apply, concurrent ``asyncio.gather`` ``apply_radar_preset`` under tight
    quota, legacy ``SINGLE_PAGE``+``{}`` URL upgrade, and preservation of user custom
@@ -21,6 +22,8 @@ Covers:
    interleaved test/digest isolation.
 6. P1-C: Real two-connection PostgreSQL out-of-order commit visibility (N1 older than N2
    commits after N2 is delivered) + overlapping ``asyncio.gather`` dispatcher deduplication.
+7. Wave 6 P1 #1/#2: Slow 39-item batch per-claim clock + overlapping dispatcher (39 sends),
+   stale-claim writeback rejection, and mid-batch disable/delete/rotation config fencing.
 """
 
 from __future__ import annotations
@@ -102,7 +105,14 @@ from app.services.opportunity_evaluation import (
 )
 from app.services.opportunity_ingest import record_opportunity_items
 from app.services.url_normalization import normalize_source_url
-from app.services.webhook_delivery_store import DELIVERY_DELIVERED, DELIVERY_FAILED
+from app.services.webhook_delivery_store import (
+    DELIVERY_DELIVERED,
+    DELIVERY_FAILED,
+    claim_alert_delivery,
+    mark_delivery_failed,
+    mark_delivery_skipped,
+    mark_delivery_succeeded,
+)
 from app.services.webhook_dispatch import (
     DigestDispatchSummary,
     dispatch_daily_digests,
@@ -446,6 +456,7 @@ async def _seed_pg_scored_opportunity(
 async def test_pg_old_0010_upgrade_to_0011_preserves_data_and_fresh_install(
     pg_engine: AsyncEngine,
 ) -> None:
+    t_last = datetime(2026, 11, 25, 9, 0, tzinfo=UTC)
     try:
         await pg_engine.dispose()
         down = _run_alembic("downgrade", "20261123_0010")
@@ -490,24 +501,146 @@ async def test_pg_old_0010_upgrade_to_0011_preserves_data_and_fresh_install(
                 text(
                     "INSERT INTO user_webhook_configs "
                     "(user_id, provider, webhook_url, language, enabled, min_score, "
-                    "daily_digest_enabled) "
-                    "VALUES (:uid, 'feishu', :url, 'bilingual', true, 80, true)"
+                    "daily_digest_enabled, last_sent_at) "
+                    "VALUES (:uid, 'feishu', :url, 'bilingual', true, 80, true, :last_sent_at)"
                 ),
-                {"uid": uid, "url": FEISHU_TEST_URL},
+                {"uid": uid, "url": FEISHU_TEST_URL, "last_sent_at": t_last},
             )
+
+        # Seed 0010 notifications: already-sent unread (<= T_last) & unsent (> T_last).
+        factory = async_sessionmaker(pg_engine, expire_on_commit=False)
+        async with factory() as session:
+            radar = Radar(
+                id=uuid4(),
+                user_id=uid,
+                name="Migrated Radar",
+                goal="Track policy grants",
+                radar_type=RadarType.OPPORTUNITY,
+                categories=["public_tender"],
+                keywords=["tender"],
+                status=ResourceStatus.ACTIVE,
+                notification_threshold=80,
+            )
+            source = Source(
+                id=uuid4(),
+                user_id=uid,
+                name="Migrated Source",
+                source_type=SourceType.URL,
+                url="https://www.ccgp.gov.cn/cggg/zygg/",
+                normalized_url=f"https://www.ccgp.gov.cn/cggg/zygg/?u={uid.hex[:8]}",
+                poll_interval_minutes=60,
+                status=ResourceStatus.ACTIVE,
+            )
+            run = CollectionRun(
+                id=uuid4(),
+                source_id=source.id,
+                trigger_type=CollectionTriggerType.SCHEDULE,
+                status=CollectionRunStatus.SUCCEEDED,
+            )
+            artifact = SourceArtifact(
+                id=uuid4(),
+                source_id=source.id,
+                artifact_key=f"art-mig-{uid.hex[:8]}",
+                canonical_url="https://www.ccgp.gov.cn/cggg/zygg/",
+                first_seen_at=t_last - timedelta(hours=1),
+                last_seen_at=t_last,
+            )
+            session.add_all([radar, source])
+            await session.flush()
+            session.add_all([RadarSource(radar_id=radar.id, source_id=source.id), run, artifact])
+            await session.flush()
+            await _seed_pg_scored_opportunity(
+                session,
+                user_id=uid,
+                radar_id=radar.id,
+                source_id=source.id,
+                run_id=run.id,
+                artifact_id=artifact.id,
+                version=1,
+                title="Already Sent Unread Before",
+                created_at=t_last - timedelta(minutes=10),
+            )
+            await _seed_pg_scored_opportunity(
+                session,
+                user_id=uid,
+                radar_id=radar.id,
+                source_id=source.id,
+                run_id=run.id,
+                artifact_id=artifact.id,
+                version=2,
+                title="Already Sent Unread Boundary",
+                created_at=t_last,
+            )
+            await _seed_pg_scored_opportunity(
+                session,
+                user_id=uid,
+                radar_id=radar.id,
+                source_id=source.id,
+                run_id=run.id,
+                artifact_id=artifact.id,
+                version=3,
+                title="Unsent Unread Pre-Upgrade",
+                created_at=t_last + timedelta(minutes=5),
+            )
+            await session.commit()
 
         await pg_engine.dispose()
         up = _run_alembic("upgrade", "head")
         assert up.returncode == 0, up.stderr
 
-        factory = async_sessionmaker(pg_engine, expire_on_commit=False)
+        # Verify 0011 backfilled alert_window_started_at == last_sent_at and preserves config.
         async with factory() as session:
             view = await saas_webhooks.get_webhook_config(session, user_id=uid)
             assert view.configured is True
             assert view.provider == "feishu"
             assert view.min_score == 80
             row = await session.get(UserWebhookConfig, uid)
-            assert row is not None and row.consecutive_alert_failures == 0
+            assert row is not None
+            assert row.consecutive_alert_failures == 0
+            assert row.alert_window_started_at == t_last
+
+            # Seed post-upgrade new notification (> T_last).
+            await _seed_pg_scored_opportunity(
+                session,
+                user_id=uid,
+                radar_id=radar.id,
+                source_id=source.id,
+                run_id=run.id,
+                artifact_id=artifact.id,
+                version=4,
+                title="New Post-Upgrade Notice",
+                created_at=t_last + timedelta(minutes=15),
+            )
+            await session.commit()
+
+        # Cutover rule: delivers ONLY unsent unread (> T_last) + new post-upgrade (0 replays!).
+        cutover_sender = _RecordingWebhookSender()
+        delivered = await dispatch_recent_notification_alerts(
+            factory,
+            lookback_minutes=1440,
+            batch_size=50,
+            sender=cutover_sender,
+            now=t_last + timedelta(minutes=20),
+        )
+        assert delivered == 2
+        assert [item.title for _, item in cutover_sender.alerts] == [
+            "Unsent Unread Pre-Upgrade",
+            "New Post-Upgrade Notice",
+        ]
+        assert (
+            await dispatch_recent_notification_alerts(
+                factory,
+                lookback_minutes=1440,
+                batch_size=50,
+                sender=cutover_sender,
+                now=t_last + timedelta(minutes=25),
+            )
+            == 0
+        )
+
+        async with factory() as session:
+            row_after = await session.get(UserWebhookConfig, uid)
+            assert row_after is not None and row_after.alert_window_started_at == t_last
 
             async def ok_sender(target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
                 del item
@@ -517,33 +650,6 @@ async def test_pg_old_0010_upgrade_to_0011_preserves_data_and_fresh_install(
             assert test_res.delivered is True
 
         # Non-empty webhook_alert_deliveries MUST refuse downgrade to 20261123_0010.
-        async with factory() as session:
-            u2, r2, s2, run2, art2 = await _seed_pg_webhook_user_context(
-                session, label="guard", webhook_url=WECOM_TEST_URL
-            )
-            _, nid = await _seed_pg_scored_opportunity(
-                session,
-                user_id=u2,
-                radar_id=r2,
-                source_id=s2,
-                run_id=run2,
-                artifact_id=art2,
-                version=1,
-                title="Guard Notice",
-                created_at=datetime.now(UTC),
-            )
-            assert nid is not None
-            session.add(
-                WebhookAlertDelivery(
-                    notification_id=nid,
-                    user_id=u2,
-                    status=DELIVERY_DELIVERED,
-                    attempts=1,
-                    delivered_at=datetime.now(UTC),
-                )
-            )
-            await session.commit()
-
         await pg_engine.dispose()
         guarded = _run_alembic("downgrade", "20261123_0010")
         assert guarded.returncode != 0
@@ -1352,3 +1458,315 @@ async def test_pg_webhook_out_of_order_two_connections_and_overlapping_dispatch(
         rows = list((await session.scalars(select(WebhookAlertDelivery))).all())
         assert {r.notification_id for r in rows} == {n1_id, n2_id}
         assert all(r.status == DELIVERY_DELIVERED and r.attempts == 1 for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_pg_webhook_slow_batch_fencing_and_mid_batch_config_changes(
+    pg_engine: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(pg_engine, expire_on_commit=False)
+    t0 = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    base = t0 - timedelta(minutes=30)
+
+    # Part A: Slow 39-item batch (8s/item -> #39 claimed at +304s) overlapped by 2nd dispatcher
+    # with stale_claim_seconds=300 produces EXACTLY 39 sends (0 duplicates).
+    slow_ids: list[UUID] = []
+    async with factory() as session:
+        u_slow, r_slow, s_slow, run_slow, art_slow = await _seed_pg_webhook_user_context(
+            session, label="pg-slow", webhook_url=FEISHU_TEST_URL
+        )
+        for idx in range(1, 40):
+            _, nid = await _seed_pg_scored_opportunity(
+                session,
+                user_id=u_slow,
+                radar_id=r_slow,
+                source_id=s_slow,
+                run_id=run_slow,
+                artifact_id=art_slow,
+                version=idx,
+                title=f"PG Slow #{idx:02d}",
+                created_at=base + timedelta(seconds=idx),
+            )
+            assert nid is not None
+            slow_ids.append(nid)
+        await session.commit()
+
+    current = [t0]
+    overlap_counts: list[int] = []
+
+    def clock() -> datetime:
+        return current[0]
+
+    class _SlowPgSender(_RecordingWebhookSender):
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            if item.title == "PG Slow #39" and not overlap_counts:
+                overlap_counts.append(
+                    await dispatch_recent_notification_alerts(
+                        factory,
+                        batch_size=50,
+                        sender=self,
+                        clock=clock,
+                        stale_claim_seconds=300,
+                    )
+                )
+            current[0] += timedelta(seconds=8)
+            return await super().send_alert(target, item)
+
+    slow_sender = _SlowPgSender()
+    delivered_slow = await dispatch_recent_notification_alerts(
+        factory, batch_size=50, sender=slow_sender, clock=clock, stale_claim_seconds=300
+    )
+    assert delivered_slow == 39
+    assert overlap_counts == [0]
+    slow_titles = [item.title for _, item in slow_sender.alerts]
+    assert slow_titles == [f"PG Slow #{i:02d}" for i in range(1, 40)]
+    async with factory() as session:
+        d39 = await session.get(WebhookAlertDelivery, slow_ids[38])
+        assert d39 is not None
+        assert d39.claimed_at == t0 + timedelta(seconds=38 * 8)
+        assert d39.delivered_at == t0 + timedelta(seconds=39 * 8)
+        assert d39.attempts == 1
+
+    # Part B: Stale worker writeback rejection after newer reclaim & delivery.
+    t1 = t0 + timedelta(hours=1)
+    async with factory() as session:
+        _, stale_nid = await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_slow,
+            radar_id=r_slow,
+            source_id=s_slow,
+            run_id=run_slow,
+            artifact_id=art_slow,
+            version=40,
+            title="PG Stale Fence",
+            created_at=t1 - timedelta(minutes=1),
+        )
+        assert stale_nid is not None
+        await session.commit()
+
+    claim1 = await claim_alert_delivery(
+        factory, notification_id=stale_nid, user_id=u_slow, now_utc=t1, stale_claim_seconds=300
+    )
+    assert claim1 is not None and claim1.attempts == 1
+    claim2 = await claim_alert_delivery(
+        factory,
+        notification_id=stale_nid,
+        user_id=u_slow,
+        now_utc=t1 + timedelta(seconds=305),
+        stale_claim_seconds=300,
+    )
+    assert claim2 is not None and claim2.attempts == 2
+    assert await mark_delivery_succeeded(factory, claim=claim2, now_utc=t1 + timedelta(seconds=306))
+    assert (
+        await mark_delivery_failed(
+            factory,
+            claim=claim1,
+            error_code="stale_err",
+            now_utc=t1 + timedelta(seconds=310),
+        )
+        is None
+    )
+    assert (
+        await mark_delivery_succeeded(factory, claim=claim1, now_utc=t1 + timedelta(seconds=311))
+        is False
+    )
+    assert (
+        await mark_delivery_skipped(factory, claim=claim1, now_utc=t1 + timedelta(seconds=312))
+        is False
+    )
+    async with factory() as session:
+        d_stale = await session.get(WebhookAlertDelivery, stale_nid)
+        cfg_slow = await session.get(UserWebhookConfig, u_slow)
+        assert d_stale is not None and cfg_slow is not None
+        assert d_stale.status == DELIVERY_DELIVERED and d_stale.attempts == 2
+        assert d_stale.delivered_at == t1 + timedelta(seconds=306)
+        assert cfg_slow.last_sent_at == t1 + timedelta(seconds=306)
+        assert cfg_slow.consecutive_alert_failures == 0
+        assert cfg_slow.alert_backoff_until is None
+        assert cfg_slow.last_error_code is None
+
+    # Part C: Mid-batch disable, delete, and URL rotation (both success & failure on old URL).
+    t2 = t1 + timedelta(hours=1)
+    async with factory() as session:
+        u_dis, r_dis, s_dis, run_dis, art_dis = await _seed_pg_webhook_user_context(
+            session, label="pg-dis", webhook_url=FEISHU_TEST_URL
+        )
+        u_del, r_del, s_del, run_del, art_del = await _seed_pg_webhook_user_context(
+            session, label="pg-del", webhook_url=FEISHU_TEST_URL
+        )
+        u_ro, r_ro, s_ro, run_ro, art_ro = await _seed_pg_webhook_user_context(
+            session, label="pg-rotok", webhook_url=FEISHU_TEST_URL
+        )
+        u_rf, r_rf, s_rf, run_rf, art_rf = await _seed_pg_webhook_user_context(
+            session, label="pg-rotfail", webhook_url=FEISHU_TEST_URL
+        )
+        _, n_dis2 = await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_dis,
+            radar_id=r_dis,
+            source_id=s_dis,
+            run_id=run_dis,
+            artifact_id=art_dis,
+            version=2,
+            title="PG DIS #2",
+            created_at=t2 - timedelta(seconds=8),
+        )
+        await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_dis,
+            radar_id=r_dis,
+            source_id=s_dis,
+            run_id=run_dis,
+            artifact_id=art_dis,
+            version=1,
+            title="PG DIS #1",
+            created_at=t2 - timedelta(seconds=9),
+        )
+        _, n_del2 = await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_del,
+            radar_id=r_del,
+            source_id=s_del,
+            run_id=run_del,
+            artifact_id=art_del,
+            version=2,
+            title="PG DEL #2",
+            created_at=t2 - timedelta(seconds=6),
+        )
+        await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_del,
+            radar_id=r_del,
+            source_id=s_del,
+            run_id=run_del,
+            artifact_id=art_del,
+            version=1,
+            title="PG DEL #1",
+            created_at=t2 - timedelta(seconds=7),
+        )
+        await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_ro,
+            radar_id=r_ro,
+            source_id=s_ro,
+            run_id=run_ro,
+            artifact_id=art_ro,
+            version=1,
+            title="PG ROTOK #1",
+            created_at=t2 - timedelta(seconds=5),
+        )
+        await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_ro,
+            radar_id=r_ro,
+            source_id=s_ro,
+            run_id=run_ro,
+            artifact_id=art_ro,
+            version=2,
+            title="PG ROTOK #2",
+            created_at=t2 - timedelta(seconds=4),
+        )
+        _, n_rf1 = await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_rf,
+            radar_id=r_rf,
+            source_id=s_rf,
+            run_id=run_rf,
+            artifact_id=art_rf,
+            version=1,
+            title="PG ROTFAIL #1",
+            created_at=t2 - timedelta(seconds=3),
+        )
+        await _seed_pg_scored_opportunity(
+            session,
+            user_id=u_rf,
+            radar_id=r_rf,
+            source_id=s_rf,
+            run_id=run_rf,
+            artifact_id=art_rf,
+            version=2,
+            title="PG ROTFAIL #2",
+            created_at=t2 - timedelta(seconds=2),
+        )
+        assert n_dis2 is not None and n_del2 is not None and n_rf1 is not None
+        await session.commit()
+
+    class _MutatingPgSender(_RecordingWebhookSender):
+        async def send_alert(self, target: WebhookTarget, item: AlertItem) -> WebhookDeliveryResult:
+            if item.title == "PG DIS #1":
+                async with factory() as s:
+                    cfg = await s.get(UserWebhookConfig, u_dis)
+                    assert cfg is not None
+                    cfg.enabled = False
+                    cfg.last_error_code = "user_disabled"
+                    await s.commit()
+            elif item.title == "PG DEL #1":
+                async with factory() as s:
+                    cfg = await s.get(UserWebhookConfig, u_del)
+                    assert cfg is not None
+                    await s.delete(cfg)
+                    await s.commit()
+            elif item.title == "PG ROTOK #1":
+                async with factory() as s:
+                    cfg = await s.get(UserWebhookConfig, u_ro)
+                    assert cfg is not None
+                    cfg.provider = "wecom"
+                    cfg.webhook_url = WECOM_TEST_URL
+                    cfg.last_sent_at = None
+                    cfg.last_error_code = "fresh_rotated"
+                    await s.commit()
+            elif item.title == "PG ROTOK #2":
+                async with factory() as s:
+                    cfg = await s.get(UserWebhookConfig, u_ro)
+                    assert cfg is not None
+                    assert cfg.last_sent_at is None
+                    assert cfg.last_error_code == "fresh_rotated"
+            elif item.title == "PG ROTFAIL #1" and target.url == FEISHU_TEST_URL:
+                async with factory() as s:
+                    cfg = await s.get(UserWebhookConfig, u_rf)
+                    assert cfg is not None
+                    cfg.provider = "wecom"
+                    cfg.webhook_url = WECOM_TEST_URL
+                    cfg.consecutive_alert_failures = 0
+                    cfg.alert_backoff_until = None
+                    cfg.last_error_code = None
+                    await s.commit()
+                raise WebhookError("http_error", "old url 502", retryable=True, status_code=502)
+            return await super().send_alert(target, item)
+
+    mut_sender = _MutatingPgSender()
+    delivered_mut = await dispatch_recent_notification_alerts(
+        factory, batch_size=50, sender=mut_sender, now=t2
+    )
+    assert delivered_mut == 5
+    pairs = [(t.url, i.title) for t, i in mut_sender.alerts]
+    assert (FEISHU_TEST_URL, "PG DIS #1") in pairs
+    assert all(title != "PG DIS #2" for _, title in pairs)
+    assert (FEISHU_TEST_URL, "PG DEL #1") in pairs
+    assert all(title != "PG DEL #2" for _, title in pairs)
+    assert (FEISHU_TEST_URL, "PG ROTOK #1") in pairs
+    assert (WECOM_TEST_URL, "PG ROTOK #2") in pairs
+    assert (WECOM_TEST_URL, "PG ROTFAIL #2") in pairs
+
+    async with factory() as session:
+        c_dis = await session.get(UserWebhookConfig, u_dis)
+        c_del = await session.get(UserWebhookConfig, u_del)
+        c_rf = await session.get(UserWebhookConfig, u_rf)
+        d_rf1 = await session.get(WebhookAlertDelivery, n_rf1)
+        assert c_dis is not None and c_dis.enabled is False
+        assert c_dis.last_error_code == "user_disabled" and c_dis.last_sent_at is None
+        assert await session.get(WebhookAlertDelivery, n_dis2) is None
+        assert c_del is None
+        assert await session.get(WebhookAlertDelivery, n_del2) is None
+        assert c_rf is not None and c_rf.webhook_url == WECOM_TEST_URL
+        assert c_rf.consecutive_alert_failures == 0 and c_rf.alert_backoff_until is None
+        assert c_rf.last_error_code is None
+        assert d_rf1 is not None and d_rf1.status == DELIVERY_FAILED
+        assert d_rf1.next_attempt_at == t2
+
+    # Next pass immediately retries PG ROTFAIL #1 on rotated WECOM_TEST_URL.
+    retried = await dispatch_recent_notification_alerts(
+        factory, batch_size=50, sender=mut_sender, now=t2
+    )
+    assert retried == 1
+    assert (WECOM_TEST_URL, "PG ROTFAIL #1") in [(t.url, i.title) for t, i in mut_sender.alerts]

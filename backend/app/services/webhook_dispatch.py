@@ -120,12 +120,9 @@ def target_from_config(config: WebhookConfigRecord) -> wp.WebhookTarget:
         provider = wp.WebhookProvider((config.provider or "").strip().lower())
     except ValueError:
         raise wp.WebhookError("invalid_provider", "Unsupported provider", retryable=False) from None
-    url = (config.webhook_url or "").strip()
-    if not url:
+    if not (url := (config.webhook_url or "").strip()):
         raise wp.WebhookError("invalid_webhook_url", "Webhook URL is empty", retryable=False)
-    return wp.WebhookTarget(
-        provider=provider, url=url, language=normalize_language(config.language)
-    )
+    return wp.WebhookTarget(provider, url, normalize_language(config.language))
 
 
 def _log() -> Any:
@@ -137,16 +134,13 @@ def extract_change_indicator(
 ) -> str | None:
     """Derive a concise change indicator from metadata flags or notice wording."""
     if isinstance(metadata, Mapping):
-        explicit = metadata.get("change_indicator")
-        if isinstance(explicit, str) and explicit.strip():
-            return explicit.strip()[:48]
-        for keys, label in _META_CHANGE_RULES:
-            if any(metadata.get(k) is True for k in keys):
-                return label
-    haystack = f"{title} {reason}".casefold()
-    return next(
-        (lbl for hints, lbl in _TEXT_CHANGE_RULES if any(t in haystack for t in hints)), None
-    )
+        if isinstance(exp := metadata.get("change_indicator"), str) and exp.strip():
+            return exp.strip()[:48]
+        for ks, lbl in _META_CHANGE_RULES:
+            if any(metadata.get(k) is True for k in ks):
+                return lbl
+    hay = f"{title} {reason}".casefold()
+    return next((lbl for hs, lbl in _TEXT_CHANGE_RULES if any(t in hay for t in hs)), None)
 
 
 def alert_item_from_candidate(candidate: AlertCandidate) -> wp.AlertItem:
@@ -156,11 +150,18 @@ def alert_item_from_candidate(candidate: AlertCandidate) -> wp.AlertItem:
 def _as_utc(value: datetime | None) -> datetime:
     if value is None:
         return datetime.min.replace(tzinfo=UTC)
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-def _utc_timestamp(value: datetime | date | str | None) -> float | None:
-    return _as_utc(value).timestamp() if isinstance(value, datetime) else None
+def _make_tick(
+    now: datetime | None, clock: Callable[[], datetime] | None
+) -> Callable[[], datetime]:
+    def _next() -> datetime:
+        if clock is not None:
+            return _as_utc(clock())
+        return _as_utc(now) if now else datetime.now(UTC)
+
+    return _next
 
 
 def sort_digest_candidates(
@@ -169,13 +170,13 @@ def sort_digest_candidates(
     """Sort candidates by score DESC, soonest deadline ASC, newest created_at DESC."""
 
     def _key(c: AlertCandidate) -> tuple[Decimal, int, float, float, str]:
-        d = _utc_timestamp(c.item.deadline)
-        due_val = float("inf") if d is None else d
+        d = _as_utc(c.item.deadline).timestamp() if isinstance(c.item.deadline, datetime) else None
+        cr = _as_utc(c.created_at).timestamp() if isinstance(c.created_at, datetime) else 0.0
         return (
             -c.item.score,
             int(d is None),
-            due_val,
-            -(_utc_timestamp(c.created_at) or 0.0),
+            float("inf") if d is None else d,
+            -cr,
             str(c.notification_id),
         )
 
@@ -244,14 +245,16 @@ def extract_candidate_from_analysis(
         return None
     rec = analysis.recommendation.value if analysis.recommendation is not None else "monitor"
     s, t = analysis.summary or notif.reason or notif.content, doc.title or notif.title
+    chg = extract_change_indicator(None, title=t, reason=s)
+    url = notif.url or doc.canonical_url
     ai = wp.AlertItem(
         t,
-        notif.url or doc.canonical_url,
+        url,
         analysis.radar_score,
         rec,
         source_name or radar_name,
         analysis.category or "",
-        change_indicator=extract_change_indicator(None, title=t, reason=s),
+        change_indicator=chg,
         summary=s,
     )
     return AlertCandidate(notif.id, notif.user_id, ai, radar_name, notif.created_at)
@@ -260,8 +263,7 @@ def extract_candidate_from_analysis(
 async def _apply_status(
     config: WebhookConfigRecord, persist: StatusUpdater | None, patch: WebhookStatusPatch
 ) -> bool:
-    values = patch.to_values()
-    if not values:
+    if not (values := patch.to_values()):
         return True
     try:
         if persist is not None:
@@ -289,11 +291,9 @@ async def _send_webhook_operation(
     try:
         res = await send_op(target_from_config(config))
         if not res.delivered:
+            err_msg = "Webhook delivery returned delivered=False"
             raise wp.WebhookError(
-                "webhook_delivery_failed",
-                "Webhook delivery returned delivered=False",
-                retryable=True,
-                status_code=res.status_code,
+                "webhook_delivery_failed", err_msg, retryable=True, status_code=res.status_code
             )
     except Exception as exc:
         if isinstance(exc, wp.WebhookError):
@@ -323,10 +323,9 @@ async def dispatch_alert_for_notification(
     now: datetime | None = None,
 ) -> AlertDispatchOutcome:
     """Gate, format, and dispatch one webhook alert without raising or rolling back facts."""
-    if not config.enabled:
-        return AlertDispatchOutcome(False, skipped_reason="disabled")
-    if candidate.item.score < Decimal(config.min_score):
-        return AlertDispatchOutcome(False, skipped_reason="below_min_score")
+    if not config.enabled or candidate.item.score < Decimal(config.min_score):
+        skip = "disabled" if not config.enabled else "below_min_score"
+        return AlertDispatchOutcome(False, skipped_reason=skip)
     active: WebhookSender = sender if sender is not None else wp.WebhookPushService()
     patch = WebhookStatusPatch(sent_at=now or datetime.now(UTC), clear_error=True)
     return await _send_webhook_operation(
@@ -349,11 +348,10 @@ async def dispatch_digest_for_user(
     max_items: int = wp.MAX_DIGEST_ITEMS,
 ) -> AlertDispatchOutcome:
     """Gate, build, and send one user's bilingual daily digest safely."""
-    if not config.enabled or not config.daily_digest_enabled:
-        return AlertDispatchOutcome(False, skipped_reason="disabled")
     qualifying = [c for c in candidates if c.item.score >= Decimal(config.min_score)]
-    if not qualifying:
-        return AlertDispatchOutcome(False, skipped_reason="no_items")
+    if not config.enabled or not config.daily_digest_enabled or not qualifying:
+        skip = "no_items" if (config.enabled and config.daily_digest_enabled) else "disabled"
+        return AlertDispatchOutcome(False, skipped_reason=skip)
     active: WebhookSender = sender if sender is not None else wp.WebhookPushService()
     ts = now or datetime.now(UTC)
     digest = build_daily_digest(
@@ -370,72 +368,60 @@ async def dispatch_digest_for_user(
     )
 
 
-def _build_status_persister(factory: async_sessionmaker[AsyncSession]) -> StatusUpdater:
-    async def _persist(user_id: UUID, patch: WebhookStatusPatch) -> None:
-        await store.persist_config_status_values(factory, user_id=user_id, values=patch.to_values())
-
-    return _persist
-
-
 async def _load_candidates_for_notifications(
     session: AsyncSession, notification_ids: Sequence[UUID]
 ) -> list[AlertCandidate]:
     opp_rows, ana_rows = await store.load_notification_join_rows(session, notification_ids)
     out: list[AlertCandidate] = []
-    for n, s, item, rname in opp_rows:
-        if cand := extract_candidate_from_opportunity(n, s, item, radar_name=str(rname or "")):
-            out.append(cand)
-    for n, a, doc, rname, sname in ana_rows:
-        if cand := extract_candidate_from_analysis(
-            n, a, doc, radar_name=str(rname or ""), source_name=str(sname or "")
+    for n, s, i, r in opp_rows:
+        if c := extract_candidate_from_opportunity(n, s, i, radar_name=str(r or "")):
+            out.append(c)
+    for n, a, d, r, s in ana_rows:
+        if c := extract_candidate_from_analysis(
+            n, a, d, radar_name=str(r or ""), source_name=str(s or "")
         ):
-            out.append(cand)
+            out.append(c)
     return out
 
 
 async def _deliver_claimed_alert(
     factory: async_sessionmaker[AsyncSession],
-    config: WebhookConfigRecord,
-    nid: UUID,
+    claim: store.ClaimedDelivery,
     cand: AlertCandidate | None,
     *,
     sender: WebhookSender | None,
-    now_utc: datetime,
+    tick: Callable[[], datetime],
     anchor_at: datetime | None,
     backoff: tuple[int, int],
-) -> AlertDispatchOutcome:
-    uid, base_s, max_s = config.user_id, backoff[0], backoff[1]
-    if cand is None or cand.item.score < Decimal(config.min_score):
-        await store.mark_delivery_skipped(
-            factory, notification_id=nid, user_id=uid, now_utc=now_utc, anchor_at=anchor_at
-        )
-        return AlertDispatchOutcome(
-            False, skipped_reason="not_found" if cand is None else "below_min_score"
-        )
+) -> tuple[AlertDispatchOutcome, bool]:
+    cfg = claim.config
+    if cand is None or cand.item.score < Decimal(cfg.min_score):
+        await store.mark_delivery_skipped(factory, claim=claim, now_utc=tick(), anchor_at=anchor_at)
+        skip = "not_found" if cand is None else "below_min_score"
+        return AlertDispatchOutcome(False, skipped_reason=skip), False
     active: WebhookSender = sender if sender is not None else wp.WebhookPushService()
     out = await _send_webhook_operation(
-        config,
+        cfg,
         lambda t: active.send_alert(t, cand.item),
         kind="alert",
-        extra_log={"notification_id": str(nid)},
+        extra_log={"notification_id": str(claim.notification_id)},
     )
+    finish_now = tick()
     if out.delivered:
-        await store.mark_delivery_succeeded(
-            factory, notification_id=nid, user_id=uid, now_utc=now_utc, anchor_at=anchor_at
+        ok = await store.mark_delivery_succeeded(
+            factory, claim=claim, now_utc=finish_now, anchor_at=anchor_at
         )
-        return out
-    err = out.error_code or "webhook_dispatch_error"
-    await store.mark_delivery_failed(
+        return (out if ok else AlertDispatchOutcome(False, skipped_reason="stale_claim")), False
+    backed = await store.mark_delivery_failed(
         factory,
-        notification_id=nid,
-        user_id=uid,
-        error_code=err,
-        now_utc=now_utc,
+        claim=claim,
+        error_code=out.error_code or "webhook_dispatch_error",
+        now_utc=finish_now,
         anchor_at=anchor_at,
-        base_backoff_seconds=base_s,
-        max_backoff_seconds=max_s,
+        base_backoff_seconds=backoff[0],
+        max_backoff_seconds=backoff[1],
     )
-    return out
+    return out, backed is not None
 
 
 async def dispatch_webhook_alert_by_notification_id(
@@ -444,43 +430,41 @@ async def dispatch_webhook_alert_by_notification_id(
     *,
     sender: WebhookSender | None = None,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     base_backoff_seconds: int = store.DEFAULT_BASE_BACKOFF_SECONDS,
     max_backoff_seconds: int = store.DEFAULT_MAX_BACKOFF_SECONDS,
     stale_claim_seconds: int = store.DEFAULT_STALE_CLAIM_SECONDS,
 ) -> AlertDispatchOutcome:
-    """Load, atomically claim, and deliver one notification alert outside DB transactions."""
-    now_utc = now or datetime.now(UTC)
+    """Load, atomically claim with fresh config, and deliver one alert outside DB transactions."""
+    tick = _make_tick(now, clock)
     async with factory() as session:
-        notif = await session.get(ent.Notification, notification_id)
-        if notif is None:
+        if (notif := await session.get(ent.Notification, notification_id)) is None:
             return AlertDispatchOutcome(False, skipped_reason="not_found")
-        cfg = await session.get(UserWebhookConfig, notif.user_id)
-        if cfg is None:
+        if (cfg := await session.get(UserWebhookConfig, notif.user_id)) is None:
             return AlertDispatchOutcome(False, skipped_reason="not_configured")
         cands = await _load_candidates_for_notifications(session, [notif.id])
-    if not cands:
-        return AlertDispatchOutcome(False, skipped_reason="not_found")
-    if not cfg.enabled:
-        return AlertDispatchOutcome(False, skipped_reason="disabled")
-    claimed = await store.claim_alert_delivery(
+    if not cands or not cfg.enabled:
+        return AlertDispatchOutcome(False, skipped_reason="not_found" if not cands else "disabled")
+    claim = await store.claim_alert_delivery(
         factory,
         notification_id=notif.id,
         user_id=notif.user_id,
-        now_utc=now_utc,
+        now_utc=tick(),
         stale_claim_seconds=stale_claim_seconds,
+        enforce_user_backoff=False,
     )
-    if not claimed:
+    if claim is None:
         return AlertDispatchOutcome(False, skipped_reason="already_claimed")
-    return await _deliver_claimed_alert(
+    out, _ = await _deliver_claimed_alert(
         factory,
-        cfg,
-        notif.id,
+        claim,
         cands[0],
         sender=sender,
-        now_utc=now_utc,
+        tick=tick,
         anchor_at=None,
         backoff=(base_backoff_seconds, max_backoff_seconds),
     )
+    return out
 
 
 async def dispatch_recent_notification_alerts(
@@ -490,18 +474,21 @@ async def dispatch_recent_notification_alerts(
     batch_size: int = DEFAULT_ALERT_BATCH_SIZE,
     sender: WebhookSender | None = None,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     base_backoff_seconds: int = store.DEFAULT_BASE_BACKOFF_SECONDS,
     max_backoff_seconds: int = store.DEFAULT_MAX_BACKOFF_SECONDS,
     stale_claim_seconds: int = store.DEFAULT_STALE_CLAIM_SECONDS,
 ) -> int:
-    """Push due unread alerts in fair per-user round-robin order with atomic ledger claims."""
-    now_utc = now or datetime.now(UTC)
-    cutoff = now_utc - timedelta(minutes=max(1, lookback_minutes))
+    """Push due unread alerts in fair round-robin order with per-claim clocks & config fencing."""
+    tick = _make_tick(now, clock)
+    select_now = tick()
+    cutoff = select_now - timedelta(minutes=max(1, lookback_minutes))
+    anchor_at = cutoff - timedelta(microseconds=1)
     try:
         async with factory() as session:
             rows = await store.select_due_alert_rows(
                 session,
-                now_utc=now_utc,
+                now_utc=select_now,
                 cutoff=cutoff,
                 batch_size=batch_size,
                 stale_claim_seconds=stale_claim_seconds,
@@ -514,33 +501,32 @@ async def dispatch_recent_notification_alerts(
     except Exception:
         _log().warning("webhook_recent_alert_query_failed")
         return 0
-
     by_id, backed_off, delivered = {c.notification_id: c for c in cands}, set(), 0
     backoff = (base_backoff_seconds, max_backoff_seconds)
     for row in rows:
-        if row.user_id in backed_off or not row.config.enabled:
+        if row.user_id in backed_off:
             continue
-        if not await store.claim_alert_delivery(
+        claim = await store.claim_alert_delivery(
             factory,
             notification_id=row.notification_id,
             user_id=row.user_id,
-            now_utc=now_utc,
+            now_utc=tick(),
             stale_claim_seconds=stale_claim_seconds,
-        ):
+        )
+        if claim is None:
             continue
-        out = await _deliver_claimed_alert(
+        out, should_backoff = await _deliver_claimed_alert(
             factory,
-            row.config,
-            row.notification_id,
+            claim,
             by_id.get(row.notification_id),
             sender=sender,
-            now_utc=now_utc,
-            anchor_at=cutoff,
+            tick=tick,
+            anchor_at=anchor_at,
             backoff=backoff,
         )
         if out.delivered:
             delivered += 1
-        elif out.skipped_reason is None:
+        elif should_backoff:
             backed_off.add(row.user_id)
     return delivered
 
@@ -553,23 +539,27 @@ async def dispatch_daily_digests(
     since: datetime | None = None,
     sender: WebhookSender | None = None,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> DigestDispatchSummary:
-    """Sweep users with enabled daily digests and push bounded bilingual summaries."""
-    now_utc = now or datetime.now(UTC)
-    default_cutoff = since if since is not None else now_utc - timedelta(hours=max(1, window_hours))
+    """Sweep users with enabled daily digests using fresh per-user config & fenced writeback."""
+    tick = _make_tick(now, clock)
+    default_cutoff = _as_utc(since) if since else tick() - timedelta(hours=max(1, window_hours))
     async with factory() as session:
         configs = await store.select_enabled_digest_configs(session)
     if not configs:
         return DigestDispatchSummary()
-    persist, sent, skipped, failed = _build_status_persister(factory), 0, 0, 0
-    lim = max(20, max_items_per_user * 4)
+    sent, skipped, failed, lim = 0, 0, 0, max(20, max_items_per_user * 4)
     for cfg in configs:
         try:
             async with factory() as session:
+                if (loaded := await store.load_fresh_digest_config(session, cfg.user_id)) is None:
+                    skipped += 1
+                    continue
+                fresh_cfg, provider, webhook_url = loaded
                 ids = await store.select_digest_notification_ids(
                     session,
-                    user_id=cfg.user_id,
-                    last_digest_sent_at=cfg.last_digest_sent_at,
+                    user_id=fresh_cfg.user_id,
+                    last_digest_sent_at=fresh_cfg.last_digest_sent_at,
                     since=since,
                     default_cutoff=default_cutoff,
                     limit=lim,
@@ -579,12 +569,26 @@ async def dispatch_daily_digests(
             failed += 1
             _log().warning("webhook_digest_query_failed", user_id=str(cfg.user_id))
             continue
+
+        async def _persist(
+            uid: UUID, patch: WebhookStatusPatch, p: str = provider, u: str = webhook_url
+        ) -> None:
+            await store.persist_config_status_values(
+                factory,
+                user_id=uid,
+                values=patch.to_values(),
+                expected_provider=p,
+                expected_webhook_url=u,
+                require_enabled=True,
+                require_digest_enabled=True,
+            )
+
         out = await dispatch_digest_for_user(
-            cfg,
+            fresh_cfg,
             cands,
             sender=sender,
-            persist_status=persist,
-            now=now_utc,
+            persist_status=_persist,
+            now=tick(),
             max_items=max_items_per_user,
         )
         sent += int(out.delivered)

@@ -18,7 +18,9 @@ from app.domains.preset_catalog import (
     SourcePreset,
 )
 
-WebhookProviderLiteral = Literal["feishu", "dingtalk", "wecom", "slack", "discord", "generic"]
+WebhookProviderLiteral = Literal[
+    "feishu", "dingtalk", "wecom", "serverchan", "pushplus", "slack", "discord", "generic"
+]
 WebhookLanguageLiteral = Literal["zh", "en", "bilingual"]
 
 

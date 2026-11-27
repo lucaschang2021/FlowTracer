@@ -17,6 +17,19 @@ from urllib.parse import urlsplit
 import httpx
 import structlog
 
+from app.services.webhook_formatting import (
+    cut_text as _cut,
+)
+from app.services.webhook_formatting import (
+    prepare_pushplus_request as _prepare_pushplus_request,
+)
+from app.services.webhook_formatting import (
+    provider_rejected_body as _provider_rejected_body,
+)
+from app.services.webhook_formatting import (
+    wrap_provider_payload,
+)
+
 USER_AGENT = "FlowTracer-Webhook/0.1"
 DEFAULT_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS = 10.0, 5.0
 MAX_RESPONSE_BYTES, MAX_PAYLOAD_BYTES = 64 * 1024, 32 * 1024
@@ -58,6 +71,8 @@ class WebhookProvider(StrEnum):
     FEISHU = "feishu"
     DINGTALK = "dingtalk"
     WECOM = "wecom"
+    SERVERCHAN = "serverchan"
+    PUSHPLUS = "pushplus"
     SLACK = "slack"
     DISCORD = "discord"
     GENERIC = "generic"
@@ -231,7 +246,9 @@ async def resolve_and_validate_webhook_target(
         raw = await resolver(hostname)
         if not raw:
             raise WebhookError("dns_resolution_failed", "DNS returned no IPs", retryable=True)
-        ips = tuple(dict.fromkeys(_validate_global_ip(item) for item in raw))
+        unique = list(dict.fromkeys(_validate_global_ip(item) for item in raw))
+        unique.sort(key=lambda val: ((p := ipaddress.ip_address(val)).version, int(p)))
+        ips = tuple(unique)
     return ValidatedWebhookTarget(hostname, port, path_and_query, ips)
 
 
@@ -353,10 +370,6 @@ def _due_str(val: datetime | date | str | None, lang: WebhookLanguage) -> str:
     return val.isoformat() if isinstance(val, date) else (_clean(val, 40) or "N/A")
 
 
-def _cut(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: max(1, limit - 3)].rstrip() + "..."
-
-
 def _alert_lines(item: AlertItem, lang: WebhookLanguage) -> tuple[str, str]:
     title = _clean(item.title, 160) or "Untitled Opportunity"
     rec = _code(item.recommendation, _REC_LABELS, lang, "N/A")
@@ -417,31 +430,16 @@ def _wrap_payload(
     generic: dict[str, Any],
     embed_url: str = "",
 ) -> dict[str, Any]:
-    hi, mid = score >= Decimal("85"), score >= Decimal("70")
-    if provider == WebhookProvider.FEISHU:
-        tpl = "red" if hi else ("orange" if mid else "blue")
-        hdr = {"title": {"tag": "plain_text", "content": heading}, "template": tpl}
-        card = {"header": hdr, "elements": [{"tag": "markdown", "content": body}]}
-        return {"msg_type": "interactive", "card": card}
-    if provider == WebhookProvider.DINGTALK:
-        md = {"title": heading, "text": f"### {heading}\n\n{body}"}
-        return {"msgtype": "markdown", "markdown": md}
-    if provider == WebhookProvider.WECOM:
-        md = {"content": _cut(f"### {heading}\n{body}", 3600)}
-        return {"msgtype": "markdown", "markdown": md}
-    if provider == WebhookProvider.SLACK:
-        hblk = {"type": "header", "text": {"type": "plain_text", "text": heading[:150]}}
-        sblk = {"type": "section", "text": {"type": "mrkdwn", "text": _cut(body, 2900)}}
-        txt = _cut(f"{heading}\n{body}", MAX_ALERT_TEXT_CHARS)
-        return {"text": txt, "blocks": [hblk, sblk]}
-    if provider == WebhookProvider.DISCORD:
-        clr = 0xDC2626 if hi else (0xD97706 if mid else 0x2563EB)
-        desc = _cut(body, MAX_DISCORD_EMBED_CHARS)
-        emb: dict[str, Any] = {"title": heading[:256], "description": desc, "color": clr}
-        if embed_url:
-            emb["url"] = embed_url
-        return {"content": heading[:200], "embeds": [emb]}
-    return generic
+    return wrap_provider_payload(
+        provider.value,
+        heading,
+        body,
+        score,
+        generic,
+        embed_url=embed_url,
+        max_alert_text_chars=MAX_ALERT_TEXT_CHARS,
+        max_discord_embed_chars=MAX_DISCORD_EMBED_CHARS,
+    )
 
 
 def _item_dict(item: AlertItem, lang: WebhookLanguage) -> dict[str, Any]:
@@ -510,18 +508,7 @@ def _check_response(provider: WebhookProvider, resp: WebhookHttpResponse) -> Non
     if sc < 200 or sc >= 300:
         r = sc in {408, 429} or sc >= 500
         raise WebhookError("http_error", "Webhook HTTP error", retryable=r, status_code=sc)
-    cn_bot = provider in {WebhookProvider.FEISHU, WebhookProvider.DINGTALK, WebhookProvider.WECOM}
-    if not cn_bot or not resp.body:
-        return
-    try:
-        parsed = json.loads(resp.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return
-    if not isinstance(parsed, dict):
-        return
-    fkey = "code" if "code" in parsed else "StatusCode"
-    val = parsed.get(fkey if provider == WebhookProvider.FEISHU else "errcode")
-    if type(val) is int and val != 0:
+    if _provider_rejected_body(provider.value, resp.body):
         raise WebhookError("provider_rejected", "Rejected", retryable=False, status_code=sc)
 
 
@@ -557,17 +544,22 @@ class WebhookPushService:
     async def _deliver(
         self, target: WebhookTarget, payload: dict[str, Any], event_type: str
     ) -> WebhookDeliveryResult:
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(body) > MAX_PAYLOAD_BYTES:
-            raise WebhookError("invalid_payload", "Payload exceeds size limit", retryable=False)
         prov = target.provider.value
         try:
             v = await resolve_and_validate_webhook_target(target.url, self._resolver)
+            path_q, effective = (
+                _prepare_pushplus_request(v.path_and_query, payload)
+                if target.provider == WebhookProvider.PUSHPLUS
+                else (v.path_and_query, payload)
+            )
+            body = json.dumps(effective, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(body) > MAX_PAYLOAD_BYTES:
+                raise WebhookError("invalid_payload", "Payload exceeds size limit", retryable=False)
             req = WebhookHttpRequest(
                 v.resolved_ips[0],
                 v.hostname,
                 v.port,
-                v.path_and_query,
+                path_q,
                 body,
                 _JSON_HEADERS,
                 self._timeout,

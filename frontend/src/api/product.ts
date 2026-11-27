@@ -59,7 +59,15 @@ export type PresetApplyResult = {
   sourcesBound: number;
 };
 
-export type WebhookProvider = 'feishu' | 'dingtalk' | 'wecom' | 'slack' | 'discord' | 'generic';
+export type WebhookProvider =
+  | 'feishu'
+  | 'dingtalk'
+  | 'wecom'
+  | 'serverchan'
+  | 'pushplus'
+  | 'slack'
+  | 'discord'
+  | 'generic';
 export type WebhookConfig = {
   configured: boolean;
   provider: WebhookProvider | null;

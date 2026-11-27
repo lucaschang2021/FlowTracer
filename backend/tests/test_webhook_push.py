@@ -563,3 +563,63 @@ def test_new_modules_import_without_external_side_effects() -> None:
         timeout=30,
     )
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.asyncio
+async def test_personal_wechat_serverchan_and_pushplus_formatting_and_ipv4_order() -> None:
+    async def dual_stack_resolver(_hostname: str) -> list[str]:
+        return ["2402:4e00::1", "110.242.68.66"]
+
+    validated = await resolve_and_validate_webhook_target(
+        "https://sctapi.ftqq.com/SCTsecretkey1234.send", resolver=dual_stack_resolver
+    )
+    assert validated.resolved_ips == ("110.242.68.66", "2402:4e00::1")
+
+    seen: list[WebhookHttpRequest] = []
+    responses = iter(
+        [
+            WebhookHttpResponse(200, b'{"code":0,"message":"success"}'),
+            WebhookHttpResponse(200, b'{"code":40001,"message":"invalid sendkey"}'),
+            WebhookHttpResponse(200, b'{"code":200,"msg":"ok"}'),
+            WebhookHttpResponse(200, b'{"code":900,"msg":"invalid token"}'),
+        ]
+    )
+
+    async def fake_transport(req: WebhookHttpRequest) -> WebhookHttpResponse:
+        seen.append(req)
+        return next(responses)
+
+    svc = WebhookPushService(resolver=dual_stack_resolver, transport=fake_transport)
+    sc_target = WebhookTarget(
+        WebhookProvider.SERVERCHAN,
+        "https://sctapi.ftqq.com/SCTsecretkey1234.send",
+        language="zh",
+    )
+    sc_ok = await svc.send_alert(sc_target, _sample_item())
+    assert sc_ok.delivered is True
+    sc_body = json.loads(seen[0].body.decode("utf-8"))
+    assert len(sc_body["title"]) <= 32
+    assert "MIIT" in sc_body["desp"] or "人工智能" in sc_body["desp"]
+    assert seen[0].connect_ip == "110.242.68.66"
+
+    with pytest.raises(WebhookError) as sc_err:
+        await svc.send_alert(sc_target, _sample_item())
+    assert sc_err.value.code == "provider_rejected"
+
+    pp_target = WebhookTarget(
+        WebhookProvider.PUSHPLUS,
+        "https://www.pushplus.plus/send?token=pp-secret-9988&topic=grp1",
+        language="zh",
+    )
+    pp_ok = await svc.send_daily_digest(pp_target, _sample_digest(2))
+    assert pp_ok.delivered is True
+    assert seen[2].path_and_query == "/send"
+    pp_body = json.loads(seen[2].body.decode("utf-8"))
+    assert pp_body["token"] == "pp-secret-9988"  # noqa: S105
+    assert pp_body["topic"] == "grp1"
+    assert pp_body["template"] == "markdown"
+    assert "每日政策与商机简报" in pp_body["title"]
+
+    with pytest.raises(WebhookError) as pp_err:
+        await svc.send_alert(pp_target, _sample_item())
+    assert pp_err.value.code == "provider_rejected"

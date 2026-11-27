@@ -114,7 +114,8 @@ def select_evaluation_profile(
 def _request_for(
     item: OpportunityItem, radar: ent.Radar, facts: op.OpportunityFacts
 ) -> OpportunityEvaluationRequest:
-    i, kws = item, tuple(str(k) for k in (radar.keywords or ()))
+    i = item
+    kws = tuple(str(k) for k in (radar.keywords or ()))
     return OpportunityEvaluationRequest(
         i.title,
         i.description,
@@ -302,10 +303,11 @@ async def _call_provider(
         err = ProviderError("ai_invalid_output", "AI returned invalid output", retryable=False)
         return _CallResult(None, response, err)
     except Exception:
-        err = ProviderError(
-            "internal_opportunity_error", "Evaluation failed unexpectedly", retryable=False
+        return _CallResult(
+            None,
+            None,
+            ProviderError("internal_opportunity_error", "Evaluation failed", retryable=False),
         )
-        return _CallResult(None, None, err)
 
 
 def _reject_constant(value: str) -> None:
@@ -469,11 +471,7 @@ async def _maybe_notify(
     radar = await session.get(ent.Radar, target.radar_id)
     if item is None or radar is None:
         return False
-    radar_active = (
-        radar.status == ent.ResourceStatus.ACTIVE
-        and radar.deleted_at is None
-        and radar.id is not None
-    )
+    radar_active = radar.status == ent.ResourceStatus.ACTIVE and radar.deleted_at is None
     eligible = op.notification_qualified(
         hard_filter_passed=True,
         overall=overall,
@@ -512,7 +510,10 @@ async def _maybe_notify(
 
 
 async def _pending_pairs(
-    factory: async_sessionmaker[AsyncSession], *, batch_size: int
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    batch_size: int,
+    source_id: UUID | None = None,
 ) -> list[tuple[UUID, UUID]]:
     """Pairs whose latest observation is newer than their latest score."""
     latest = (
@@ -523,24 +524,24 @@ async def _pending_pairs(
         )
         .scalar_subquery()
     )
+    stmt = (
+        select(OpportunityItem.id, ent.Radar.id)
+        .join(ent.RadarSource, ent.RadarSource.source_id == OpportunityItem.source_id)
+        .join(ent.Radar, ent.Radar.id == ent.RadarSource.radar_id)
+        .where(
+            OpportunityItem.status == "active",
+            ent.Radar.user_id == OpportunityItem.user_id,
+            ent.Radar.radar_type.in_(_EVALUABLE_RADAR_TYPES),
+            ent.Radar.status == ent.ResourceStatus.ACTIVE,
+            ent.Radar.deleted_at.is_(None),
+            or_(latest.is_(None), latest < OpportunityItem.updated_at),
+            *([OpportunityItem.source_id == source_id] if source_id is not None else ()),
+        )
+        .order_by(OpportunityItem.created_at.asc(), OpportunityItem.id.asc())
+        .limit(batch_size)
+    )
     async with factory() as session:
-        rows = (
-            await session.execute(
-                select(OpportunityItem.id, ent.Radar.id)
-                .join(ent.RadarSource, ent.RadarSource.source_id == OpportunityItem.source_id)
-                .join(ent.Radar, ent.Radar.id == ent.RadarSource.radar_id)
-                .where(
-                    OpportunityItem.status == "active",
-                    ent.Radar.user_id == OpportunityItem.user_id,
-                    ent.Radar.radar_type.in_(_EVALUABLE_RADAR_TYPES),
-                    ent.Radar.status == ent.ResourceStatus.ACTIVE,
-                    ent.Radar.deleted_at.is_(None),
-                    or_(latest.is_(None), latest < OpportunityItem.updated_at),
-                )
-                .order_by(OpportunityItem.created_at.asc(), OpportunityItem.id.asc())
-                .limit(batch_size)
-            )
-        ).all()
+        rows = (await session.execute(stmt)).all()
     return [(row[0], row[1]) for row in rows]
 
 
@@ -570,14 +571,19 @@ async def dispatch_pending_opportunities(
     settings: Settings,
     *,
     batch_size: int = 10,
+    source_id: UUID | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     now: datetime | None = None,
     policy_profile_enabled: bool = False,
 ) -> int:
     ref = now or datetime.now(UTC)
     await expire_due_opportunities(factory, now=ref)
+    pairs = await _pending_pairs(factory, batch_size=batch_size, source_id=source_id)
+    if source_id is not None and len(pairs) < batch_size:
+        extra = await _pending_pairs(factory, batch_size=batch_size)
+        pairs = list(dict.fromkeys([*pairs, *extra]))[:batch_size]
     completed = 0
-    for oid, rid in await _pending_pairs(factory, batch_size=batch_size):
+    for oid, rid in pairs:
         out = await evaluate_opportunity(
             factory,
             opportunity_id=oid,

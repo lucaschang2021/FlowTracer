@@ -28,5 +28,19 @@
       "source": "/(.*)",
       "destination": { "service": "frontend" }
     }
-  ]
+  ],
+  "schedules": {
+    "scheduled-collect": {
+      "schedule": "0 */4 * * *",
+      "timezone": "Asia/Shanghai",
+      "path": "/api/internal/schedules/collect",
+      "requestMethod": "POST"
+    },
+    "daily-digest": {
+      "schedule": "30 8 * * *",
+      "timezone": "Asia/Shanghai",
+      "path": "/api/internal/schedules/daily-digest",
+      "requestMethod": "POST"
+    }
+  }
 }

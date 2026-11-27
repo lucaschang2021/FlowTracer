@@ -26,6 +26,8 @@ WEBHOOK_PROVIDERS: tuple[str, ...] = (
     "feishu",
     "dingtalk",
     "wecom",
+    "serverchan",
+    "pushplus",
     "slack",
     "discord",
     "generic",

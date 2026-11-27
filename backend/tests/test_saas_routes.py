@@ -794,4 +794,55 @@ def test_user_webhook_config_model_and_migrations_0010_0011_contract() -> None:
     assert mod_0011.down_revision == "20261123_0010"
     assert callable(mod_0011.upgrade)
     assert callable(mod_0011.downgrade)
+
+    migration_0012_path = (
+        BACKEND_ROOT / "alembic" / "versions" / "20261127_0012_personal_wechat_webhooks.py"
+    )
+    spec_0012 = importlib.util.spec_from_file_location("migration_0012", migration_0012_path)
+    assert spec_0012 is not None and spec_0012.loader is not None
+    mod_0012 = importlib.util.module_from_spec(spec_0012)
+    spec_0012.loader.exec_module(mod_0012)
+    assert mod_0012.revision == "20261127_0012"
+    assert mod_0012.down_revision == "20261125_0011"
+    assert callable(mod_0012.upgrade)
+    assert callable(mod_0012.downgrade)
     assert RadarType.POLICY.value == "policy"
+
+
+@pytest.mark.asyncio
+async def test_personal_wechat_webhook_providers_crud_and_masking(
+    test_environment: None,
+) -> None:
+    session = FakeAsyncSession()
+    user = _make_user()
+    sc_key = "SCT2998877secretkey1234"
+    pp_tok = "pushplus-secret-token-7788"
+    async with _build_client(session=session, user=user) as client:
+        sc = await client.put(
+            "/api/v1/webhooks/config",
+            json={
+                "provider": "serverchan",
+                "webhook_url": f"https://sctapi.ftqq.com/{sc_key}.send",
+                "language": "zh",
+                "enabled": True,
+                "min_score": 75,
+                "daily_digest_enabled": True,
+            },
+        )
+        pp = await client.put(
+            "/api/v1/webhooks/config",
+            json={
+                "provider": "pushplus",
+                "webhook_url": f"https://www.pushplus.plus/send?token={pp_tok}",
+                "language": "zh",
+                "enabled": True,
+                "min_score": 75,
+                "daily_digest_enabled": True,
+            },
+        )
+    assert sc.status_code == 200
+    assert sc.json()["provider"] == "serverchan"
+    assert sc_key not in sc.text
+    assert pp.status_code == 200
+    assert pp.json()["provider"] == "pushplus"
+    assert pp_tok not in pp.text

@@ -15,7 +15,31 @@ type Props = {
   request: AccountRequest;
 };
 
-const PROVIDERS: Array<{ value: WebhookProvider; zh: string; en: string; placeholder: string }> = [
+const PROVIDERS: Array<{ value: WebhookProvider; zh: string; en: string; placeholder: string; hintZh?: string; hintEn?: string }> = [
+  {
+    value: 'serverchan',
+    zh: '个人微信 · Server酱 (ServerChan)',
+    en: 'Personal WeChat · ServerChan',
+    placeholder: 'https://sctapi.ftqq.com/SCT你的SendKey.send',
+    hintZh: '前往 sct.ftqq.com 微信扫码绑定后复制 SendKey，填入 https://sctapi.ftqq.com/{SendKey}.send（或 Server酱3 域名）即可直推个人微信。',
+    hintEn: 'Sign in with WeChat at sct.ftqq.com, copy your SendKey, and enter https://sctapi.ftqq.com/{SendKey}.send.',
+  },
+  {
+    value: 'pushplus',
+    zh: '个人微信 · PushPlus 推送加',
+    en: 'Personal WeChat · PushPlus',
+    placeholder: 'https://www.pushplus.plus/send?token=你的Token',
+    hintZh: '前往 pushplus.plus 微信登录获取 Token，填入 https://www.pushplus.plus/send?token={Token}（可附 &topic=群组码），系统自动转入 JSON 安全投递。',
+    hintEn: 'Get your token at pushplus.plus and enter https://www.pushplus.plus/send?token={Token} (optional &topic=...).',
+  },
+  {
+    value: 'wecom',
+    zh: '企业微信机器人 (WeCom)',
+    en: 'WeCom Bot',
+    placeholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+    hintZh: '在企业微信群添加群机器人后复制 Webhook；开启企业微信「微信插件」后可在个人微信同步接收。',
+    hintEn: 'Add a group bot in WeCom and paste its webhook URL; WeChat sync works via WeCom plugin.',
+  },
   {
     value: 'feishu',
     zh: '飞书机器人 (Feishu)',
@@ -27,12 +51,6 @@ const PROVIDERS: Array<{ value: WebhookProvider; zh: string; en: string; placeho
     zh: '钉钉机器人 (DingTalk)',
     en: 'DingTalk Bot',
     placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
-  },
-  {
-    value: 'wecom',
-    zh: '企业微信机器人 (WeCom)',
-    en: 'WeCom Bot',
-    placeholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
   },
   {
     value: 'slack',
@@ -248,8 +266,8 @@ export function WebhookSettingsPanel({ owner, request }: Props) {
           <h2 id="webhook-heading">{t('免费 Webhook 实时推送与每日摘要', 'Free Webhook Alerts & Daily Digest')}</h2>
           <p>
             {t(
-              '支持飞书、钉钉、企业微信、Slack、Discord 与通用 HTTPS Webhook；仅在服务端安全存储，界面仅展示脱敏目标。',
-              'Supports Feishu, DingTalk, WeCom, Slack, Discord, and Generic HTTPS webhooks. URLs are masked and never echoed back.',
+              '支持个人微信（Server酱 / PushPlus）、企业微信、飞书、钉钉、Slack、Discord 与通用 HTTPS Webhook；仅在服务端安全存储，界面仅展示脱敏目标。',
+              'Supports Personal WeChat (ServerChan / PushPlus), WeCom, Feishu, DingTalk, Slack, Discord, and Generic HTTPS webhooks. URLs are masked and never echoed back.',
             )}
           </p>
         </div>
@@ -359,6 +377,11 @@ export function WebhookSettingsPanel({ owner, request }: Props) {
                 value={webhookUrl}
                 onChange={e => setWebhookUrl(e.target.value)}
               />
+              {currentProviderMeta.hintZh && (
+                <small className="muted">
+                  {t(currentProviderMeta.hintZh, currentProviderMeta.hintEn ?? currentProviderMeta.hintZh)}
+                </small>
+              )}
             </label>
 
             <div className="webhook-checks">

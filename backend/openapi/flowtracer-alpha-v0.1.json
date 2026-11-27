@@ -3660,6 +3660,8 @@
                   "feishu",
                   "dingtalk",
                   "wecom",
+                  "serverchan",
+                  "pushplus",
                   "slack",
                   "discord",
                   "generic"
@@ -3722,6 +3724,8 @@
               "feishu",
               "dingtalk",
               "wecom",
+              "serverchan",
+              "pushplus",
               "slack",
               "discord",
               "generic"
@@ -3771,6 +3775,8 @@
               "feishu",
               "dingtalk",
               "wecom",
+              "serverchan",
+              "pushplus",
               "slack",
               "discord",
               "generic"

@@ -230,10 +230,15 @@ def test_url_portal_presets_enable_bounded_detail_and_pdf_discovery() -> None:
 
 
 def test_localization_helpers_and_keyword_deduplication() -> None:
-    source = get_source_preset("us-grants-gov-new")
+    source = get_source_preset("us-nsf-upcoming-deadlines")
     assert source is not None
-    assert "Grants.gov" in source.localized_name("en")
-    assert "联邦资助" in source.localized_name("zh")
+    assert "NSF" in source.localized_name("en")
+    assert "资助" in source.localized_name("zh")
+    assert source.url == "https://www.nsf.gov/rss/rss_www_funding_upcoming.xml"
+    sam = get_source_preset("us-sam-gov-opportunities")
+    assert sam is not None
+    assert sam.url == "https://sam.gov/opportunities"
+    assert "/opportunities" in sam.allow_paths
     assert source.localized_description("zh") != source.localized_description("en")
     assert source.localized_keywords("zh") == source.keywords_zh
     assert source.localized_keywords("en") == source.keywords_en

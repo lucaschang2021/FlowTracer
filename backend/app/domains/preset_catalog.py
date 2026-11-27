@@ -340,20 +340,20 @@ def _r(
 
 SOURCE_PRESETS: tuple[SourcePreset, ...] = (
     _s(
-        "us-grants-gov-new::https://www.grants.gov/rss/GG_NewOppByAgency.xml",
-        ("美国 Grants.gov 联邦资助新公告", "Grants.gov Federal Funding (RSS)"),
-        ("美国联邦官方资助机会聚合 RSS。", "Official U.S. federal grants RSS feed."),
+        "us-nsf-upcoming-deadlines::https://www.nsf.gov/rss/rss_www_funding_upcoming.xml",
+        ("美国 NSF 即将截止资助项目 (RSS)", "NSF Upcoming Funding Deadlines (RSS)"),
+        ("NSF 即将截止的联邦资助项目 RSS。", "Official NSF upcoming grant deadlines RSS."),
         ("rss", "opportunity", "us", "en", 60, "single_page"),
-        ("联邦拨款|资助机会|项目申报", "federal grant|funding opportunity|NOFO"),
-        "U.S. HHS (Grants.gov)::grant|federal|rss::",
+        ("联邦拨款|资助机会|申报截止", "federal grant|funding opportunity|deadline"),
+        "National Science Foundation::grant|federal|deadline|rss::",
     ),
     _s(
-        "us-sam-gov-opportunities::https://sam.gov/content/opportunities",
+        "us-sam-gov-opportunities::https://sam.gov/opportunities",
         ("美国 SAM.gov 联邦采购招标平台", "SAM.gov Federal Contract Opportunities"),
         ("美国联邦总务署官方合同采购门户。", "Official U.S. GSA federal RFP portal."),
         ("url", "opportunity", "us", "en", 120, "same_domain"),
         ("美国政府采购|联邦招标|RFP", "federal procurement|solicitation|RFP"),
-        "U.S. GSA (SAM.gov)::tender|procurement|federal::/content/opportunities|/opp/",
+        "U.S. GSA (SAM.gov)::tender|procurement|federal::/opportunities|/opp/",
     ),
     _s(
         "us-nih-grants-guide::https://grants.nih.gov/grants/guide/newsfeed/fundingopps.xml",
@@ -477,12 +477,12 @@ RADAR_PRESETS: tuple[RadarPreset, ...] = (
     _r(
         "us-federal-grants-tenders",
         ("美国联邦基金与政府采购雷达", "US Federal Grants & Procurement Radar"),
-        ("聚合 Grants.gov、SAM.gov、NIH 与 NSF。", "Aggregate Grants.gov, SAM.gov, NIH & NSF."),
+        ("聚合 NSF、SAM.gov、NIH 与联邦公报。", "Aggregate NSF, SAM.gov, NIH & Federal Register."),
         ("识别联邦基金、SBIR、采购 RFP 及监管法规。", "Surface U.S. grants, SBIR calls, and RFPs."),
         ("opportunity", "us", "en", 80),
         "federal_grant|contract_tender|research_funding|regulation",
         ("联邦基金|联邦采购|SBIR|美国法规", "federal grant|NOFO|SAM.gov|RFP|SBIR"),
-        "us-grants-gov-new|us-sam-gov-opportunities|us-nih-grants-guide|us-nsf-funding|us-federal-register",
+        "us-nsf-upcoming-deadlines|us-sam-gov-opportunities|us-nih-grants-guide|us-nsf-funding|us-federal-register",
     ),
     _r(
         "eu-un-global-tenders-grants",
@@ -505,7 +505,7 @@ RADAR_PRESETS: tuple[RadarPreset, ...] = (
             "国家自然科学基金|科研资助|国际合作|基金指南",
             "research grant|NSFC|NIH|NSF|Horizon Europe",
         ),
-        "cn-nsfc-grants|us-nih-grants-guide|us-nsf-funding|us-grants-gov-new|eu-funding-tenders",
+        "cn-nsfc-grants|us-nih-grants-guide|us-nsf-funding|us-nsf-upcoming-deadlines|eu-funding-tenders",
     ),
 )
 

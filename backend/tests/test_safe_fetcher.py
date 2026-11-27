@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import gzip
+import ssl
 import tracemalloc
 
 import pytest
@@ -415,3 +416,49 @@ async def test_redirect_limit_and_total_timeout_are_safe(
         )
     assert timeout_error.value.code == "request_timeout"
     assert timeout_error.value.retryable
+
+
+@pytest.mark.asyncio
+async def test_validate_target_orders_ipv4_before_ipv6_and_fetcher_fails_over() -> None:
+    async def dual_stack_resolver(_hostname: str) -> list[str]:
+        return ["2600:9000:291e::1", "3.175.64.24", "3.175.64.120"]
+
+    _host, _port, _tls, addresses = await validate_target(
+        "https://example.com/feed.xml", dual_stack_resolver
+    )
+    assert addresses == ["3.175.64.24", "3.175.64.120", "2600:9000:291e::1"]
+
+    tried: list[str] = []
+
+    async def flaky_first_ip(**kwargs: object) -> WireResponse:
+        ip = str(kwargs["connect_ip"])
+        tried.append(ip)
+        if ip == "3.175.64.24":
+            raise CollectionError("http_error", "Connection failed", retryable=True)
+        return WireResponse(200, {"content-type": "application/rss+xml"}, b"<rss/>")
+
+    fetched = await SafeFetcher(resolver=dual_stack_resolver, transport=flaky_first_ip).fetch(
+        "https://example.com/feed.xml", SourceType.RSS
+    )
+    assert tried == ["3.175.64.24", "3.175.64.120"]
+    assert fetched.body == b"<rss/>"
+
+
+@pytest.mark.asyncio
+async def test_default_transport_marks_tls_cert_failure_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fail_tls(*_args: object, **_kwargs: object) -> object:
+        raise ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+
+    monkeypatch.setattr("app.services.safe_fetcher.asyncio.open_connection", fail_tls)
+    with pytest.raises(CollectionError, match="TLS certificate verification failed") as caught:
+        await default_transport(
+            url="https://broken-tls.example/rss.xml",
+            connect_ip=PUBLIC_V4,
+            hostname="broken-tls.example",
+            port=443,
+            use_tls=True,
+        )
+    assert caught.value.code == "http_error"
+    assert not caught.value.retryable

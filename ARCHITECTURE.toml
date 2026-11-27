@@ -325,13 +325,14 @@ ag0_changes_ci = false
 
 [gate.compatibility]
 api_drift = "forbidden"
-# Re-frozen by SaaS Web MVP Wave 4 (deadline_after opportunity window + default PDF MIME).
+# Re-frozen by Beta UX polish (opportunity score_state/counts/scoring_provider + run analysis counts).
 # Previous blobs:
+# 35ea628ce48cf4588836d852376091e7047010c8 (SaaS Web MVP Wave 4),
 # a116721fdb47abf645cdfcc88b88c34ff0cfb32d (SaaS Web MVP Wave 2),
 # faff18501e341a356aa0bb319a800b839ceccdfc (ACQ-1 closure Phase 3, docs/75, ADR-040),
 # 15446149558692d02729e63832de1a72f0df9f9f (WP-7),
 # 67d99e7ca912ce7e299346ec9efe0a53b32d485b (Alpha baseline).
-openapi_blob = "35ea628ce48cf4588836d852376091e7047010c8"
+openapi_blob = "49a89780a86b79bcc386fab15df723bd9464879d"
 database_drift = "forbidden"
 alembic_head = "20260830_0004"
 migration_changes = "forbidden"

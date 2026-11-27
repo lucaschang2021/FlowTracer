@@ -45,6 +45,45 @@ export function normalizedWheel(delta: number, mode: number, height: number): nu
   return clamp(delta * (mode === 1 ? 16 : mode === 2 ? height : 1), -100, 100);
 }
 
+export function wheelZoomFactor(delta: number, ctrlKey = false): number {
+  const sensitivity = ctrlKey ? 0.0045 : 0.0012;
+  return Math.exp(-delta * sensitivity);
+}
+
+export function inverseNodeScale(zoom: number): number {
+  const safeZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+  const netScale = clamp(Math.pow(safeZoom, 0.65), 0.55, 1.55);
+  return netScale / safeZoom;
+}
+
+export function dampView(current: View, target: View, dtMs: number): { view: View; settled: boolean } {
+  const alpha = 1 - Math.pow(1 - 0.22, clamp(dtMs, 1, 64) / 16.67);
+  const dx = target.x - current.x;
+  const dy = target.y - current.y;
+  const dz = target.zoom - current.zoom;
+  if (Math.abs(dx) < 0.25 && Math.abs(dy) < 0.25 && Math.abs(dz) < 0.0008) {
+    return { view: { ...target }, settled: true };
+  }
+  return {
+    view: {
+      x: current.x + dx * alpha,
+      y: current.y + dy * alpha,
+      zoom: current.zoom + dz * alpha,
+    },
+    settled: false,
+  };
+}
+
+export function focusView(point: Point, size: Size, panelWidth: number, targetZoom = 1.25): View {
+  const zoom = clamp(targetZoom, MIN_ZOOM, MAX_ZOOM);
+  const width = Math.max(200, size.width - panelWidth);
+  return {
+    x: width / 2 - point.x * zoom,
+    y: size.height / 2 - point.y * zoom,
+    zoom,
+  };
+}
+
 export function keepInView(view: View, point: Point, size: Size, panelWidth: number): View {
   const screen = toScreen(point, view);
   const right = Math.max(130, size.width - panelWidth - 130);

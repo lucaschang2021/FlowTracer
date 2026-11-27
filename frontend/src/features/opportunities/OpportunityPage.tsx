@@ -6,13 +6,21 @@ import type {
   Opportunity,
   OpportunityPage as Page,
   OpportunityRecommendation,
+  OpportunityScore,
+  OpportunityScoreState,
   OpportunityStatus,
+  ScoringProvider,
 } from '../../api/product';
 import type { UniverseRadar } from '../universe/model';
 import { usePreferences } from '../../app/Preferences';
 import '../memory/product.css';
 
-type Props = { owner: string; radars: UniverseRadar[]; request: AccountRequest };
+type Props = {
+  owner: string;
+  radars: UniverseRadar[];
+  defaultRadarId?: string | null;
+  request: AccountRequest;
+};
 type Filters = {
   radarId: string;
   status: '' | OpportunityStatus;
@@ -21,6 +29,7 @@ type Filters = {
   currency: string;
   deadline: string;
   deadlineAfter: string;
+  scoreState: '' | OpportunityScoreState;
 };
 type Translate = (zh: string, en: string) => string;
 type UrgencyTone = 'expired' | 'urgent' | 'soon' | 'normal';
@@ -28,7 +37,25 @@ type DeadlineBadge = { tone: UrgencyTone; label: string; dateText: string };
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
-const empty: Filters = { radarId: '', status: '', recommendation: '', minScore: '', currency: '', deadline: '', deadlineAfter: '' };
+const FAKE_OPPORTUNITY_REASON = 'Deterministic local opportunity evaluation.';
+
+function resolveDefaultRadarId(radars: UniverseRadar[], preferred?: string | null): string {
+  if (preferred && radars.some(r => r.id === preferred)) return preferred;
+  return radars.find(r => r.status === 'active')?.id ?? radars[0]?.id ?? '';
+}
+
+function initialFilters(radars: UniverseRadar[], preferred?: string | null): Filters {
+  return {
+    radarId: resolveDefaultRadarId(radars, preferred),
+    status: '',
+    recommendation: '',
+    minScore: '',
+    currency: '',
+    deadline: '',
+    deadlineAfter: '',
+    scoreState: 'scored',
+  };
+}
 
 const message = (value: unknown) => {
   const e = errorMessage(value);
@@ -50,6 +77,17 @@ function isSafeHttpUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isDemoScore(score: OpportunityScore | null | undefined, provider?: ScoringProvider): boolean {
+  if (!score) return false;
+  return provider === 'fake' || score.reason.trim() === FAKE_OPPORTUNITY_REASON;
+}
+
+function excerptText(raw: string, maxChars = 160): string {
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (!compact) return '';
+  return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 1)}…`;
 }
 
 function formatNumber(value: number): string {
@@ -106,19 +144,25 @@ function recommendationLabel(rec: OpportunityRecommendation | null | undefined, 
     case 'dismiss':
       return t('忽略 (dismiss)', 'Dismiss (dismiss)');
     default:
-      return t('未评分', 'unscored');
+      return t('待评估', 'Pending');
   }
 }
 
-function buildActionSummary(detail: Opportunity, payload: ActionPayload | null, t: Translate): string {
+function buildActionSummary(
+  detail: Opportunity,
+  payload: ActionPayload | null,
+  t: Translate,
+  provider?: ScoringProvider,
+): string {
   const badge = getDeadlineBadge(detail.deadline, detail.status, t);
   const budget = formatBudget(detail.budgetMin, detail.budgetMax, detail.currency, t);
+  const demo = isDemoScore(detail.score, provider);
   const lines = [
     `${t('机会标题', 'Opportunity')}: ${detail.title}`,
     `${t('发布平台', 'Portal / Platform')}: ${detail.platform ?? '—'}`,
     `${t('状态', 'Status')}: ${detail.status}`,
     `${t('推荐动作', 'Recommendation')}: ${recommendationLabel(detail.score?.recommendation, t)}`,
-    `${t('综合评分', 'Score')}: ${detail.score?.overallScore ?? '—'}`,
+    `${t('综合评分', 'Score')}: ${detail.score?.overallScore ?? '—'}${demo ? ` (${t('演示评分', 'Demo score')})` : ''}`,
     `${t('预算', 'Budget')}: ${budget}`,
     `${t('截止日期', 'Deadline')}: ${detail.deadline ?? '—'}${badge ? ` (${badge.label})` : ''}`,
     `${t('来源链接', 'Source URL')}: ${detail.sourceUrl}`,
@@ -127,7 +171,7 @@ function buildActionSummary(detail: Opportunity, payload: ActionPayload | null, 
     lines.push(
       `${t('硬性过滤', 'Hard filter')}: ${detail.score.hardFilterPassed ? t('通过', 'passed') : t('未通过', 'failed')}`,
     );
-    if (detail.score.reason) lines.push(`${t('评估理由', 'Reason')}: ${detail.score.reason}`);
+    if (detail.score.reason) lines.push(`${t('推荐理由', 'Reason')}: ${detail.score.reason}`);
   }
   if (detail.skills.length > 0) {
     lines.push(`${t('关键标签 / 技能', 'Tags / Skills')}: ${detail.skills.map(safe).join(', ')}`);
@@ -174,10 +218,10 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function OpportunityPage({ owner, radars, request }: Props) {
+export function OpportunityPage({ owner, radars, defaultRadarId, request }: Props) {
   const { t } = usePreferences();
-  const [draft, setDraft] = useState(empty);
-  const [filters, setFilters] = useState(empty);
+  const [draft, setDraft] = useState<Filters>(() => initialFilters(radars, defaultRadarId));
+  const [filters, setFilters] = useState<Filters>(() => initialFilters(radars, defaultRadarId));
   const [deadlinePreset, setDeadlinePreset] = useState<7 | 30 | null>(null);
   const [page, setPage] = useState(1);
   const [data, setData] = useState<Page | null>(null);
@@ -194,6 +238,27 @@ export function OpportunityPage({ owner, radars, request }: Props) {
   const pendingDetail = useRef<string | null>(null);
   const triggers = useRef(new Map<string, HTMLButtonElement>());
   const copyTimer = useRef<number | null>(null);
+  const manualRadarChoice = useRef(false);
+  const prevDefaultRadar = useRef<string | null | undefined>(defaultRadarId);
+
+  useEffect(() => {
+    const preferredChanged = prevDefaultRadar.current !== defaultRadarId;
+    prevDefaultRadar.current = defaultRadarId;
+    if (preferredChanged && defaultRadarId && radars.some(r => r.id === defaultRadarId)) {
+      manualRadarChoice.current = false;
+      setDraft(prev => ({ ...prev, radarId: defaultRadarId, scoreState: 'scored' }));
+      setFilters(prev => ({ ...prev, radarId: defaultRadarId, scoreState: 'scored' }));
+      setPage(1);
+      return;
+    }
+    if (!manualRadarChoice.current && !filters.radarId && radars.length > 0) {
+      const nextRadar = resolveDefaultRadarId(radars, defaultRadarId);
+      if (nextRadar) {
+        setDraft(prev => ({ ...prev, radarId: nextRadar }));
+        setFilters(prev => ({ ...prev, radarId: nextRadar }));
+      }
+    }
+  }, [radars, defaultRadarId, filters.radarId]);
 
   useEffect(() => {
     const id = ++gen.current;
@@ -213,6 +278,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
         currency: filters.currency || null,
         deadline,
         ...(deadlineAfter ? { deadlineAfter } : {}),
+        ...(filters.scoreState ? { scoreState: filters.scoreState } : {}),
       }),
     )
       .then(value => {
@@ -255,9 +321,29 @@ export function OpportunityPage({ owner, radars, request }: Props) {
     setPage(1);
   };
 
+  const selectRadarScope = (radarId: string) => {
+    manualRadarChoice.current = true;
+    applyQuickFilter({ ...filters, radarId }, deadlinePreset);
+  };
+
+  const selectScoreState = (scoreState: '' | OpportunityScoreState) => {
+    if (scoreState === 'unscored') {
+      applyQuickFilter({ ...filters, scoreState, recommendation: '', minScore: '' }, deadlinePreset);
+      return;
+    }
+    applyQuickFilter({ ...filters, scoreState }, deadlinePreset);
+  };
+
   const toggleRecommendationPill = (rec: OpportunityRecommendation) => {
     const nextRec = filters.recommendation === rec ? '' : rec;
-    applyQuickFilter({ ...filters, recommendation: nextRec }, deadlinePreset);
+    applyQuickFilter(
+      {
+        ...filters,
+        recommendation: nextRec,
+        scoreState: nextRec ? 'scored' : filters.scoreState,
+      },
+      deadlinePreset,
+    );
   };
 
   const toggleDeadlinePill = (days: 7 | 30) => {
@@ -304,8 +390,14 @@ export function OpportunityPage({ owner, radars, request }: Props) {
       setError(t('截止日期无效。', 'Deadline is invalid.'));
       return;
     }
-    const nextFilters = draft.deadline ? draft : { ...draft, deadlineAfter: '' };
+    manualRadarChoice.current = true;
+    const requiresScore = Boolean(draft.recommendation || draft.minScore !== '');
+    const nextFilters: Filters = {
+      ...(draft.deadline ? draft : { ...draft, deadlineAfter: '' }),
+      scoreState: requiresScore && draft.scoreState === 'unscored' ? 'scored' : draft.scoreState,
+    };
     setPage(1);
+    setDraft(nextFilters);
     setFilters(nextFilters);
   };
 
@@ -358,7 +450,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
 
   const copyActionSummary = async () => {
     if (!detail) return;
-    const ok = await copyText(buildActionSummary(detail, payload, t));
+    const ok = await copyText(buildActionSummary(detail, payload, t, data?.scoringProvider));
     showCopyNote(
       ok
         ? t('已复制行动摘要与复核清单。', 'Action summary & review checklist copied.')
@@ -369,6 +461,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
   if (detail || detailLoading || (detailError && payload === null)) {
     const detailBadge = detail ? getDeadlineBadge(detail.deadline, detail.status, t) : null;
     const budgetText = detail ? formatBudget(detail.budgetMin, detail.budgetMax, detail.currency, t) : '—';
+    const detailDemo = detail ? isDemoScore(detail.score, data?.scoringProvider) : false;
     return (
       <section className="product-page" aria-labelledby="opp-detail">
         <span className="eyebrow">FLOWTRACER / OPPORTUNITIES</span>
@@ -390,6 +483,9 @@ export function OpportunityPage({ owner, radars, request }: Props) {
             <header className="opp-detail-head">
               <h2>{detail.title}</h2>
               <div className="opp-badge-row">
+                {detailDemo && (
+                  <span className="opp-badge opp-badge-demo">{t('演示评分', 'Demo score')}</span>
+                )}
                 {detail.score?.recommendation && (
                   <span className={`opp-badge opp-badge-${detail.score.recommendation}`}>
                     {recommendationLabel(detail.score.recommendation, t)}
@@ -410,7 +506,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
               </button>
               {isSafeHttpUrl(detail.sourceUrl) && (
                 <a className="text-button opp-source-link" href={detail.sourceUrl} target="_blank" rel="noopener noreferrer">
-                  {t('打开官方来源', 'Open source link')}
+                  {t('打开官方来源 ↗', 'Open source link ↗')}
                 </a>
               )}
               {copyNote && (
@@ -448,12 +544,12 @@ export function OpportunityPage({ owner, radars, request }: Props) {
                 <dd>{detail.estimatedEffortHours ?? '—'}</dd>
               </div>
               <div>
-                <dt>{t('最新分数', 'Latest score')}</dt>
+                <dt>{detailDemo ? t('演示评分', 'Demo score') : t('最新分数', 'Latest score')}</dt>
                 <dd>{detail.score?.overallScore ?? '—'}</dd>
               </div>
               <div>
                 <dt>{t('建议', 'Recommendation')}</dt>
-                <dd>{detail.score?.recommendation ?? '—'}</dd>
+                <dd>{detail.score?.recommendation ?? t('待评估', 'Pending')}</dd>
               </div>
               <div>
                 <dt>{t('交付 / 资助类型', 'Delivery / Grant type')}</dt>
@@ -468,7 +564,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
             </div>
             {detail.score && (
               <>
-                <h3>{t('评估', 'Evaluation')}</h3>
+                <h3>{detailDemo ? t('演示评分理由', 'Demo evaluation') : t('推荐理由与评估', 'Recommendation reason & evaluation')}</h3>
                 <p>{detail.score.reason}</p>
                 <p>
                   {t('硬性过滤', 'Hard filter')}:{' '}
@@ -518,11 +614,16 @@ export function OpportunityPage({ owner, radars, request }: Props) {
     );
   }
 
-  const hasQuickActive =
-    filters.recommendation !== '' ||
-    filters.deadline !== '' ||
-    filters.deadlineAfter !== '' ||
-    filters.status !== '';
+  const scoredCount = data?.scoredCount ?? (filters.scoreState === 'scored' ? (data?.total ?? 0) : 0);
+  const unscoredCount = data?.unscoredCount ?? (filters.scoreState === 'unscored' ? (data?.total ?? 0) : 0);
+  const scopeTotal =
+    data?.scoredCount !== undefined && data?.unscoredCount !== undefined
+      ? data.scoredCount + data.unscoredCount
+      : (data?.total ?? 0);
+  const currentRadar = radars.find(r => r.id === filters.radarId);
+  const demoModeActive =
+    data?.scoringProvider === 'fake' ||
+    Boolean(data?.items.some(item => isDemoScore(item.score, data.scoringProvider)));
 
   return (
     <section className="product-page" aria-labelledby="opp-heading">
@@ -530,18 +631,78 @@ export function OpportunityPage({ owner, radars, request }: Props) {
       <h1 id="opp-heading">{t('机会', 'Opportunities')}</h1>
       <p className="page-summary">
         {t(
-          '政策补贴、公开招投标与资助机会的实时事实、紧急度评分与只读复核载荷。',
-          'Live policy, tender & grant facts, deadline urgency scores, and read-only review payloads.',
+          '默认优先展示当前雷达中已评分的记录，附带推荐理由与原文入口；待评估记录可随时切换查看。',
+          'Prioritizes scored opportunities for the active Radar with reasons and source links; pending items remain one click away.',
         )}
       </p>
-      <div className="opp-quick-bar" role="group" aria-label={t('快捷筛选', 'Quick filters')}>
+
+      <div className="opp-scope-bar">
+        <div className="opp-scope-summary">
+          <strong>
+            {currentRadar
+              ? t(`当前雷达：${currentRadar.name}`, `Active Radar: ${currentRadar.name}`)
+              : t('当前范围：全部雷达', 'Scope: All Radars')}
+          </strong>
+          {data && (
+            <small>
+              {t(
+                `共入库 ${scopeTotal} 条 · 已评分 ${scoredCount} 条 · 待评估 ${unscoredCount} 条`,
+                `${scopeTotal} ingested · ${scoredCount} scored · ${unscoredCount} pending evaluation`,
+              )}
+            </small>
+          )}
+        </div>
+        {radars.length > 0 && (
+          <label className="opp-scope-select">
+            <span>{t('切换雷达', 'Switch Radar')}</span>
+            <select value={filters.radarId} onChange={e => selectRadarScope(e.target.value)}>
+              <option value="">{t('全部雷达', 'All Radars')}</option>
+              {radars.map(r => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+
+      {demoModeActive && (
+        <div className="opp-demo-banner" role="note">
+          <span className="opp-badge opp-badge-demo">{t('演示评分', 'Demo score')}</span>
+          <span>
+            {t(
+              '当前使用本地演示评分（fake），仅用于验证采集与筛选流程；接入真实模型后将以同一批原文对照评分与理由。',
+              'Demo scoring (fake) is active for workflow verification. Connect a real model to compare live scores and reasons on these records.',
+            )}
+          </span>
+        </div>
+      )}
+
+      <div className="opp-quick-bar" role="group" aria-label={t('评估状态与快捷筛选', 'Evaluation state & quick filters')}>
         <button
           type="button"
-          className={`opp-pill${!hasQuickActive ? ' active' : ''}`}
-          aria-pressed={!hasQuickActive}
-          onClick={() => applyQuickFilter({ ...filters, status: '', recommendation: '', deadline: '', deadlineAfter: '' }, null)}
+          className={`opp-pill${filters.scoreState === 'scored' ? ' active' : ''}`}
+          aria-pressed={filters.scoreState === 'scored'}
+          onClick={() => selectScoreState('scored')}
         >
-          {t('全部机会', 'All opportunities')}
+          {t(`已评分 (${scoredCount})`, `Scored (${scoredCount})`)}
+        </button>
+        <button
+          type="button"
+          className={`opp-pill${filters.scoreState === 'unscored' ? ' active' : ''}`}
+          aria-pressed={filters.scoreState === 'unscored'}
+          onClick={() => selectScoreState('unscored')}
+        >
+          {t(`待评估 (${unscoredCount})`, `Pending (${unscoredCount})`)}
+        </button>
+        <button
+          type="button"
+          className={`opp-pill${filters.scoreState === '' ? ' active' : ''}`}
+          aria-pressed={filters.scoreState === ''}
+          onClick={() => selectScoreState('')}
+        >
+          {t(`全部 (${scopeTotal})`, `All (${scopeTotal})`)}
         </button>
         <button
           type="button"
@@ -584,6 +745,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
           {t('仅看有效', 'Active only')}
         </button>
       </div>
+
       <form className="product-filters" onSubmit={apply}>
         <label>
           Radar
@@ -653,6 +815,7 @@ export function OpportunityPage({ owner, radars, request }: Props) {
         </label>
         <button className="text-button">{t('应用筛选', 'Apply')}</button>
       </form>
+
       {error && (
         <div className="product-state" role="alert">
           <p>{error}</p>
@@ -664,7 +827,23 @@ export function OpportunityPage({ owner, radars, request }: Props) {
       {loading ? (
         <p role="status">{t('正在载入机会…', 'Loading opportunities…')}</p>
       ) : !error && data?.items.length === 0 ? (
-        <p className="product-state">{t('暂无匹配机会。', 'No matching opportunities.')}</p>
+        <div className="product-state">
+          {filters.scoreState === 'scored' && unscoredCount > 0 ? (
+            <>
+              <p>
+                {t(
+                  `当前雷达暂未产生已评分记录，另有 ${unscoredCount} 条已入库记录等待评估。`,
+                  `No scored records yet for this Radar; ${unscoredCount} ingested records are pending evaluation.`,
+                )}
+              </p>
+              <button type="button" className="text-button" onClick={() => selectScoreState('unscored')}>
+                {t(`查看 ${unscoredCount} 条待评估记录 →`, `View ${unscoredCount} pending records →`)}
+              </button>
+            </>
+          ) : (
+            <p>{t('暂无匹配机会。', 'No matching opportunities.')}</p>
+          )}
+        </div>
       ) : (
         !error &&
         data && (
@@ -673,29 +852,59 @@ export function OpportunityPage({ owner, radars, request }: Props) {
               {data.items.map(item => {
                 const badge = getDeadlineBadge(item.deadline, item.status, t);
                 const budget = formatBudget(item.budgetMin, item.budgetMax, item.currency, t);
+                const demoScore = isDemoScore(item.score, data.scoringProvider);
+                const descExcerpt = excerptText(item.description, 150);
                 return (
                   <li key={item.id}>
-                    <button
-                      className="product-row"
-                      ref={node => {
-                        if (node) triggers.current.set(item.id, node);
-                        else triggers.current.delete(item.id);
-                      }}
-                      onClick={() => void open(item.id)}
-                    >
-                      <strong>{item.title}</strong>
-                      <span className="opp-score">{item.score?.overallScore ?? '—'}</span>
-                      <span className="opp-row-meta">
+                    <article className="opp-card">
+                      <header className="opp-card-head">
+                        <button
+                          type="button"
+                          className="opp-card-title"
+                          ref={node => {
+                            if (node) triggers.current.set(item.id, node);
+                            else triggers.current.delete(item.id);
+                          }}
+                          onClick={() => void open(item.id)}
+                        >
+                          {item.title}
+                        </button>
+                        <div className="opp-score-block">
+                          <span className="opp-score">
+                            {item.score?.overallScore != null ? item.score.overallScore : '—'}
+                          </span>
+                          {demoScore ? (
+                            <span className="opp-badge opp-badge-demo">{t('演示评分', 'Demo score')}</span>
+                          ) : !item.score ? (
+                            <span className="opp-badge opp-badge-pending">{t('待评估', 'Pending')}</span>
+                          ) : null}
+                        </div>
+                      </header>
+
+                      <p className="opp-card-reason">
+                        {item.score ? (
+                          <>
+                            <strong>{demoScore ? t('演示评分理由', 'Demo reason') : t('推荐理由', 'Reason')}：</strong>
+                            {item.score.reason}
+                          </>
+                        ) : (
+                          <>
+                            <strong>{t('待评估', 'Pending')}：</strong>
+                            {descExcerpt || t('已入库，尚未完成评分分析。', 'Ingested and awaiting scoring.')}
+                          </>
+                        )}
+                      </p>
+
+                      <div className="opp-row-meta">
                         <small>
-                          {item.status} · {item.score?.recommendation ?? 'unscored'} · {budget}
-                          {item.platform ? ` · ${item.platform}` : ''}
+                          {item.platform ? `${item.platform} · ` : ''}
+                          {budget} · {item.status}
                         </small>
                         <span className="opp-badge-row">
-                          {item.score?.recommendation === 'act_now' && (
-                            <span className="opp-badge opp-badge-act_now">{t('立即行动', 'Act now')}</span>
-                          )}
-                          {item.score?.recommendation === 'review' && (
-                            <span className="opp-badge opp-badge-review">{t('待复核', 'Review')}</span>
+                          {item.score?.recommendation && (
+                            <span className={`opp-badge opp-badge-${item.score.recommendation}`}>
+                              {recommendationLabel(item.score.recommendation, t)}
+                            </span>
                           )}
                           {badge && (
                             <span className={`opp-badge opp-badge-${badge.tone}`}>
@@ -703,8 +912,24 @@ export function OpportunityPage({ owner, radars, request }: Props) {
                             </span>
                           )}
                         </span>
-                      </span>
-                    </button>
+                      </div>
+
+                      <div className="opp-card-actions">
+                        <button type="button" className="text-button opp-card-action" onClick={() => void open(item.id)}>
+                          {t('查看详情', 'Inspect details')}
+                        </button>
+                        {isSafeHttpUrl(item.sourceUrl) && (
+                          <a
+                            className="text-button opp-source-link opp-card-action"
+                            href={item.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('打开原文 ↗', 'Open source ↗')}
+                          </a>
+                        )}
+                      </div>
+                    </article>
                   </li>
                 );
               })}

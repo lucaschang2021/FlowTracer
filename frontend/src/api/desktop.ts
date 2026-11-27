@@ -38,7 +38,24 @@ export type SourcePage = { items: SourceRecord[]; page: number; pageSize: number
 export type SourceCreateInput = { name: string; sourceType: 'rss' | 'url'; url: string; pollIntervalMinutes: number; sourceFamily?: SourceFamily };
 export type CollectionRunStatus = 'queued' | 'running' | 'succeeded' | 'partial' | 'failed';
 export type CollectionQueued = { runId: string; status: CollectionRunStatus };
-export type CollectionRun = { id: string; sourceId: string; status: CollectionRunStatus; fetchedCount: number; createdCount: number; duplicateCount: number; failedCount: number; errorCode?: string | null; errorMessage?: string | null };
+export type CollectionRun = {
+  id: string;
+  sourceId: string;
+  status: CollectionRunStatus;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  fetchedCount: number;
+  createdCount: number;
+  duplicateCount: number;
+  failedCount: number;
+  analyzedCount?: number;
+  scoredOpportunityCount?: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+};
+export type CollectionRunPage = { items: CollectionRun[]; page: number; pageSize: number; total: number };
 export type AnalysisStatus = 'pending' | 'running' | 'completed' | 'failed';
 export type Recommendation = 'must_read' | 'read' | 'monitor' | 'archive';
 export type IntelligenceQuery = { page: number; pageSize: number; radarId?: string | null; status?: AnalysisStatus | null; recommendation?: Recommendation | null; category?: string | null; minScore?: number | null };
@@ -106,6 +123,8 @@ export const desktopApi = {
   unbindSource: (radarId: string, sourceId: string) => call<void>('radar_sources_unbind', () => webApi.unbindSource(radarId, sourceId), { radarId, sourceId }),
   collectSource: (sourceId: string, idempotencyKey: string) => call<CollectionQueued>('sources_collect', () => webApi.collectSource(sourceId, idempotencyKey), { sourceId, idempotencyKey }),
   collectionRun: (runId: string, sourceId: string) => call<CollectionRun>('collection_runs_get', () => webApi.collectionRun(runId, sourceId), { runId, sourceId }),
+  sourceRuns: (sourceId: string, page = 1, pageSize = 5) => callWebOnly<CollectionRunPage>(() => webApi.sourceRuns(sourceId, page, pageSize)),
+  retryCollectionRun: (runId: string) => callWebOnly<CollectionQueued>(() => webApi.retryCollectionRun(runId)),
   intelligence: (input:IntelligenceQuery) => call<IntelligencePage>('intelligence_list', () => webApi.intelligence(input), { input }),
   intelligenceDetail: (analysisId:string, radarId:string) => call<IntelligenceDetail>('intelligence_get', () => webApi.intelligenceDetail(analysisId, radarId), { analysisId, radarId }),
   bookmarks: (page=1,pageSize=20) => call<BookmarkPage>('bookmarks_list', () => webApi.bookmarks(page, pageSize), { page, pageSize }),
@@ -127,6 +146,7 @@ export const desktopApi = {
         ...(input.currency !== undefined ? { currency: input.currency } : {}),
         ...(input.deadline !== undefined ? { deadline: input.deadline } : {}),
         ...(input.deadlineAfter !== undefined ? { deadlineAfter: input.deadlineAfter } : {}),
+        ...(input.scoreState !== undefined ? { scoreState: input.scoreState } : {}),
       },
     },
   ),

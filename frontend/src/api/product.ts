@@ -9,10 +9,12 @@ export type MemorySearchItem = { analysisId:string;documentId:string;radarId:str
 export type MemorySearchResult = { items:MemorySearchItem[];query:string;topK:number };
 export type OpportunityStatus='active'|'expired'|'removed'|'rejected';
 export type OpportunityRecommendation='act_now'|'review'|'watch'|'dismiss';
+export type OpportunityScoreState='scored'|'unscored';
+export type ScoringProvider='fake'|'openai_compatible';
 export type OpportunityScore={id:string;radarId:string;scoreVersion:string;hardFilterPassed:boolean;disqualifiers:unknown[];fit:number|null;expectedValue:number|null;completionProbability:number|null;effortEfficiency:number|null;timeToDelivery:number|null;competition:number|null;ambiguity:number|null;risk:number|null;overallScore:number|null;recommendation:OpportunityRecommendation;reason:string;scoredAt:string};
 export type Opportunity={id:string;sourceId:string;title:string;platform:string|null;description:string;budgetMin:number|null;budgetMax:number|null;currency:string|null;skills:unknown[];deadline:string|null;publishedAt:string|null;estimatedEffortHours:number|null;deliveryType:string|null;profileVersion:string;sourceUrl:string;status:OpportunityStatus;createdAt:string;updatedAt:string;score:OpportunityScore|null};
-export type OpportunityPage={items:Opportunity[];page:number;pageSize:number;total:number};
-export type OpportunityQuery={page:number;pageSize:number;radarId?:string|null;status?:OpportunityStatus|null;recommendation?:OpportunityRecommendation|null;minScore?:number|null;currency?:string|null;deadline?:string|null;deadlineAfter?:string|null};
+export type OpportunityPage={items:Opportunity[];page:number;pageSize:number;total:number;scoredCount?:number;unscoredCount?:number;scoringProvider?:ScoringProvider};
+export type OpportunityQuery={page:number;pageSize:number;radarId?:string|null;status?:OpportunityStatus|null;recommendation?:OpportunityRecommendation|null;minScore?:number|null;currency?:string|null;deadline?:string|null;deadlineAfter?:string|null;scoreState?:OpportunityScoreState|null};
 export type ActionPayload={opportunityId:string;payloadVersion:string;payload:Record<string,unknown>;payloadHash:string;generatedAt:string};
 export type NotificationStatus='unread'|'read';export type NotificationPriority='normal'|'high'|'critical';export type NotificationKind='intelligence'|'opportunity';
 export type NotificationItem={id:string;kind:NotificationKind;analysisId:string|null;opportunityId:string|null;title:string;content:string;priority:NotificationPriority;reason:string;url:string|null;status:NotificationStatus;createdAt:string;readAt:string|null};

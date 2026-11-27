@@ -1159,3 +1159,259 @@ async def test_preset_apply_preserves_explicit_opt_out_and_freelance_profile_cho
                 assert selected_profile == "freelance-v1"
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_opportunities_prioritize_scored_expose_counts_and_run_analysis_metrics(
+    test_environment: None,
+) -> None:
+    """Scored-first opportunity ordering, score_state filter, counts, and run analysis metrics."""
+    from app.services.collection_run_metrics import collection_run_analysis_counts
+
+    engine, factory, _sql = _create_fk_sqlite_factory()
+    try:
+        user = await _seed_user(factory)
+        now = datetime(2026, 11, 27, 4, 0, tzinfo=UTC)
+        radar_id = uuid4()
+        source_id = uuid4()
+        run_id = uuid4()
+        artifact_id = uuid4()
+
+        async with factory() as session:
+            session.add(
+                Radar(
+                    id=radar_id,
+                    user_id=user.id,
+                    name="US Federal Policy Radar",
+                    goal="Track federal grants and policy notices",
+                    radar_type=RadarType.POLICY,
+                    categories=["policy"],
+                    keywords=["grant"],
+                    status=ResourceStatus.ACTIVE,
+                )
+            )
+            session.add(
+                Source(
+                    id=source_id,
+                    user_id=user.id,
+                    name="Federal Register RSS",
+                    source_type=SourceType.RSS,
+                    url="https://www.federalregister.gov/api/v1/documents.rss",
+                    normalized_url="https://www.federalregister.gov/api/v1/documents.rss",
+                    poll_interval_minutes=60,
+                    status=ResourceStatus.ACTIVE,
+                    config={},
+                    source_family=SourceFamily.POLICY,
+                    discovery_mode=DiscoveryMode.SINGLE_PAGE,
+                    acquisition_profile={},
+                )
+            )
+            await session.flush()
+            session.add(RadarSource(radar_id=radar_id, source_id=source_id))
+            session.add(
+                CollectionRun(
+                    id=run_id,
+                    source_id=source_id,
+                    trigger_type=CollectionTriggerType.MANUAL,
+                    status=CollectionRunStatus.PARTIAL,
+                    started_at=now,
+                    finished_at=now + timedelta(seconds=2),
+                    fetched_count=200,
+                    created_count=154,
+                    duplicate_count=0,
+                    failed_count=46,
+                )
+            )
+            await session.flush()
+            session.add(
+                SourceArtifact(
+                    id=artifact_id,
+                    source_id=source_id,
+                    artifact_key="f" * 64,
+                    canonical_url="https://www.federalregister.gov/d/1",
+                    first_seen_at=now,
+                    last_seen_at=now,
+                )
+            )
+            await session.flush()
+
+            # Older scored items (mid score 72, high score 88) + newer unscored item.
+            opp_specs = [
+                ("Mid Scored Grant", now - timedelta(minutes=3), Decimal("72.00"), "review"),
+                ("High Scored Grant", now - timedelta(minutes=2), Decimal("88.50"), "act_now"),
+                ("Newest Pending Notice", now - timedelta(minutes=1), None, None),
+            ]
+            for idx, (title, created_at, score_val, rec) in enumerate(opp_specs, start=1):
+                snap_id = uuid4()
+                opp_id = uuid4()
+                raw_id = uuid4()
+                doc_id = uuid4()
+                session.add(
+                    AcquisitionSnapshot(
+                        id=snap_id,
+                        artifact_id=artifact_id,
+                        collection_run_id=run_id,
+                        version=idx,
+                        fetched_at=created_at,
+                        title=title,
+                        normalized_content=title,
+                        safe_metadata={},
+                        structure_summary={},
+                        content_hash=f"{idx:064x}",
+                        metadata_hash=f"{(idx + 50):064x}",
+                        structure_hash=f"{(idx + 100):064x}",
+                        extractor_version="v1",
+                        quality_score=Decimal("0.9000"),
+                        evidence={},
+                    )
+                )
+                await session.flush()
+                session.add(
+                    OpportunityItem(
+                        id=opp_id,
+                        user_id=user.id,
+                        source_id=source_id,
+                        artifact_id=artifact_id,
+                        snapshot_id=snap_id,
+                        profile_version="policy-tender-grant-v1",
+                        title=title,
+                        description=f"Details for {title}",
+                        source_url=f"https://www.federalregister.gov/d/{idx}",
+                        status="active",
+                        created_at=created_at,
+                        updated_at=created_at,
+                    )
+                )
+                session.add(
+                    RawItem(
+                        id=raw_id,
+                        source_id=source_id,
+                        collection_run_id=run_id,
+                        snapshot_id=snap_id,
+                        external_id=f"fr-{idx}",
+                        canonical_url=f"https://www.federalregister.gov/d/{idx}",
+                        title=title,
+                        fetched_at=created_at,
+                        content_type="application/rss+xml",
+                        raw_text=title,
+                        content_hash=f"{(idx + 200):064x}",
+                        item_metadata={},
+                        status=RawItemStatus.CLEANED,
+                    )
+                )
+                await session.flush()
+                if score_val is not None and rec is not None:
+                    session.add(
+                        OpportunityScore(
+                            id=uuid4(),
+                            opportunity_id=opp_id,
+                            radar_id=radar_id,
+                            score_version="policy-tender-grant-score-v1",
+                            evaluation_version=1,
+                            hard_filter_passed=True,
+                            disqualifiers=[],
+                            fit=80,
+                            expected_value=80,
+                            completion_probability=80,
+                            effort_efficiency=80,
+                            time_to_delivery=80,
+                            competition=30,
+                            ambiguity=20,
+                            risk=20,
+                            overall_score=score_val,
+                            recommendation=rec,
+                            reason="Deterministic local opportunity evaluation.",
+                            scored_at=now,
+                        )
+                    )
+                    session.add(
+                        Document(
+                            id=doc_id,
+                            raw_item_id=raw_id,
+                            canonical_url=f"https://www.federalregister.gov/d/{idx}",
+                            title=title,
+                            content=title,
+                            word_count=3,
+                            content_hash=f"{(idx + 300):064x}",
+                            status=DocumentStatus.READY,
+                        )
+                    )
+                    await session.flush()
+                    session.add(
+                        Analysis(
+                            id=uuid4(),
+                            document_id=doc_id,
+                            radar_id=radar_id,
+                            pipeline_version="v1",
+                            prompt_version="v1",
+                            status=AnalysisStatus.COMPLETED,
+                            provider="fake",
+                            model="flowtracer-fake-v1",
+                        )
+                    )
+            await session.commit()
+
+        async with factory() as session:
+            counts = await collection_run_analysis_counts(session, [run_id])
+            assert counts[run_id] == (2, 2)
+
+        app = create_app(Settings())
+
+        async def _override_session() -> AsyncIterator[Any]:
+            async with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_session] = _override_session
+        app.dependency_overrides[get_current_user] = lambda: user
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            all_resp = await client.get("/api/v1/opportunities", params={"radar_id": str(radar_id)})
+            scored_resp = await client.get(
+                "/api/v1/opportunities",
+                params={"radar_id": str(radar_id), "score_state": "scored"},
+            )
+            pending_resp = await client.get(
+                "/api/v1/opportunities",
+                params={"radar_id": str(radar_id), "score_state": "unscored"},
+            )
+            run_resp = await client.get(f"/api/v1/collection-runs/{run_id}")
+            source_runs_resp = await client.get(f"/api/v1/sources/{source_id}/runs")
+
+        assert all_resp.status_code == 200
+        all_body = all_resp.json()
+        assert [item["title"] for item in all_body["items"]] == [
+            "High Scored Grant",
+            "Mid Scored Grant",
+            "Newest Pending Notice",
+        ]
+        assert all_body["scored_count"] == 2
+        assert all_body["unscored_count"] == 1
+        assert all_body["scoring_provider"] == "fake"
+
+        assert scored_resp.status_code == 200
+        scored_body = scored_resp.json()
+        assert scored_body["total"] == 2
+        assert scored_body["scored_count"] == 2
+        assert scored_body["unscored_count"] == 1
+        assert [item["title"] for item in scored_body["items"]] == [
+            "High Scored Grant",
+            "Mid Scored Grant",
+        ]
+
+        assert pending_resp.status_code == 200
+        pending_body = pending_resp.json()
+        assert pending_body["total"] == 1
+        assert pending_body["scored_count"] == 2
+        assert pending_body["unscored_count"] == 1
+        assert [item["title"] for item in pending_body["items"]] == ["Newest Pending Notice"]
+
+        assert run_resp.status_code == 200
+        assert run_resp.json()["analyzed_count"] == 2
+        assert run_resp.json()["scored_opportunity_count"] == 2
+        assert source_runs_resp.status_code == 200
+        assert source_runs_resp.json()["items"][0]["analyzed_count"] == 2
+        assert source_runs_resp.json()["items"][0]["scored_opportunity_count"] == 2
+    finally:
+        engine.dispose()

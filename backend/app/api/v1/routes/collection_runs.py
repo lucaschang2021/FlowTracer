@@ -11,6 +11,7 @@ from app.models.entities import CollectionRun, CollectionRunStatus, RawItemStatu
 from app.schemas.acquisition import CollectionQueuedResponse, CollectionRunResponse, RawItemPage
 from app.schemas.errors import documented_error
 from app.services import acquisition
+from app.services.collection_run_metrics import collection_run_analysis_counts
 
 router = APIRouter(
     responses={
@@ -71,8 +72,13 @@ async def get_collection_run(
     run_id: UUID,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
-) -> CollectionRun:
-    return await acquisition.get_owned_run(session, user_id=user.id, run_id=run_id)
+) -> CollectionRunResponse:
+    run: CollectionRun = await acquisition.get_owned_run(session, user_id=user.id, run_id=run_id)
+    counts = await collection_run_analysis_counts(session, [run.id])
+    analyzed, scored = counts.get(run.id, (0, 0))
+    return CollectionRunResponse.from_run(
+        run, analyzed_count=analyzed, scored_opportunity_count=scored
+    )
 
 
 @router.get("/{run_id}/items", response_model=RawItemPage)

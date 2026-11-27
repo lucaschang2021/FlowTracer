@@ -91,7 +91,8 @@ select:focus-visible { outline:2px solid #e4d4ae; outline-offset:4px; }
 .login-enter:hover { color:#101a26; background:#eee3c9; }
 .login-enter svg { width:18px; }
 .login-back { display:block; margin:20px auto 0; font-size:12px; color:#b2c3d3; min-height:32px; }
-@media(max-width:1200px) { .radar-node { width:210px; } .radar-name { font-size:10px; letter-spacing:.13em; } .app-header { gap:16px; } .main-nav { gap:18px; } .header-actions { gap:8px; } .utility-page,.signals-page { padding:35px 55px; } .setting-row { gap:20px; } .signal-filters { grid-template-columns:repeat(2,1fr); } }
+@media(max-width:1200px) { .radar-node { width:210px; } .radar-name { font-size:10px; letter-spacing:.13em; } .app-header { gap:14px; } .main-nav { gap:14px; } .header-actions { gap:8px; } .utility-page,.signals-page { padding:32px 28px; } .setting-row { gap:16px; } .signal-filters { grid-template-columns:repeat(2,1fr); } }
+@media(max-width:720px) { .signals-page { padding:24px 16px 48px; } .signal-filters { grid-template-columns:1fr; } .signal-facts { grid-template-columns:repeat(2,1fr); } .demo-login { width:min(430px,calc(100vw - 24px)); padding:24px 20px; } .auth-panel { width:min(470px,calc(100vw - 24px)); padding:24px 20px; } .entry-toolbar { inset:16px 16px auto; } .entry-footer { left:16px; right:16px; bottom:16px; gap:8px; } }
 @media(max-height:760px) { .radar-node .planet { width:calc(var(--planet-size)*.8); height:calc(var(--planet-size)*.8); } .radar-node { height:176px; } .intro-emblem { width:170px; height:170px; } .demo-login { padding:27px 36px; } }
 @media(prefers-reduced-motion:reduce) { .celestial-grid,.stellar-flow,.nebula-cloud { animation:none; } }
 

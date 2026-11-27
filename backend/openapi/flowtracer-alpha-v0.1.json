@@ -595,6 +595,11 @@
       },
       "CollectionRunResponse": {
         "properties": {
+          "analyzed_count": {
+            "default": 0,
+            "title": "Analyzed Count",
+            "type": "integer"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -654,6 +659,11 @@
             "format": "uuid",
             "title": "Id",
             "type": "string"
+          },
+          "scored_opportunity_count": {
+            "default": 0,
+            "title": "Scored Opportunity Count",
+            "type": "integer"
           },
           "source_id": {
             "format": "uuid",
@@ -1746,8 +1756,27 @@
             "title": "Page Size",
             "type": "integer"
           },
+          "scored_count": {
+            "default": 0,
+            "title": "Scored Count",
+            "type": "integer"
+          },
+          "scoring_provider": {
+            "default": "fake",
+            "enum": [
+              "fake",
+              "openai_compatible"
+            ],
+            "title": "Scoring Provider",
+            "type": "string"
+          },
           "total": {
             "title": "Total",
+            "type": "integer"
+          },
+          "unscored_count": {
+            "default": 0,
+            "title": "Unscored Count",
             "type": "integer"
           }
         },
@@ -5488,6 +5517,26 @@
                 }
               ],
               "title": "Deadline"
+            }
+          },
+          {
+            "in": "query",
+            "name": "score_state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "scored",
+                    "unscored"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Score State"
             }
           }
         ],

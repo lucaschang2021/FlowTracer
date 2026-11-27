@@ -1086,4 +1086,104 @@ describe('Wave 2 preset catalog & webhook settings endpoints', () => {
       },
     });
   });
+
+  it('serializes score_state, maps opportunity scoring metadata, and exposes source runs and retry in Web mode', async () => {
+    vi.stubGlobal('window', undefined);
+    const storage = memoryStorage();
+    const seenRequests: Array<{ method: string; url: string }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      seenRequests.push({ method: init?.method ?? 'GET', url });
+      if (url.endsWith('/auth/login')) return jsonResponse(rawAuth(), 200);
+      if (url.startsWith('/api/v1/opportunities?')) {
+        return jsonResponse(
+          {
+            items: [],
+            page: 1,
+            page_size: 10,
+            total: 0,
+            scored_count: 20,
+            unscored_count: 134,
+            scoring_provider: 'fake',
+          },
+          200,
+        );
+      }
+      if (url === `/api/v1/sources/${UUID.source}/runs?page=1&page_size=1`) {
+        return jsonResponse(
+          {
+            items: [
+              {
+                id: UUID.run,
+                source_id: UUID.source,
+                status: 'partial',
+                started_at: '2026-11-27T04:15:00Z',
+                finished_at: '2026-11-27T04:15:02Z',
+                fetched_count: 200,
+                created_count: 154,
+                duplicate_count: 0,
+                failed_count: 46,
+                analyzed_count: 20,
+                scored_opportunity_count: 20,
+                error_code: null,
+                error_message: null,
+                created_at: '2026-11-27T04:15:00Z',
+                updated_at: '2026-11-27T04:15:02Z',
+              },
+            ],
+            page: 1,
+            page_size: 1,
+            total: 1,
+          },
+          200,
+        );
+      }
+      if (url === `/api/v1/collection-runs/${UUID.run}/retry`) {
+        return jsonResponse({ run_id: UUID.run, status: 'queued' }, 202);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const api = createWebApi({ baseUrl: '/api/v1', fetchImpl: fetchMock, storage });
+    await api.login('analyst@example.com', 'super-secret-password');
+
+    const oppPage = await api.opportunities({
+      page: 1,
+      pageSize: 10,
+      radarId: UUID.radar,
+      scoreState: 'scored',
+    });
+    expect(oppPage.scoredCount).toBe(20);
+    expect(oppPage.unscoredCount).toBe(134);
+    expect(oppPage.scoringProvider).toBe('fake');
+    const oppUrl = new URL(`http://127.0.0.1${seenRequests.at(-1)?.url}`);
+    expect(oppUrl.searchParams.get('score_state')).toBe('scored');
+
+    await expect(
+      api.opportunities({
+        page: 1,
+        pageSize: 10,
+        scoreState: 'invalid' as unknown as 'scored',
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_input' });
+
+    const runs = await api.sourceRuns(UUID.source, 1, 1);
+    expect(runs.items[0]).toMatchObject({
+      id: UUID.run,
+      status: 'partial',
+      fetchedCount: 200,
+      createdCount: 154,
+      failedCount: 46,
+      analyzedCount: 20,
+      scoredOpportunityCount: 20,
+      finishedAt: '2026-11-27T04:15:02Z',
+    });
+
+    const retried = await api.retryCollectionRun(UUID.run);
+    expect(retried).toEqual({ runId: UUID.run, status: 'queued' });
+    expect(seenRequests.at(-1)).toEqual({
+      method: 'POST',
+      url: `/api/v1/collection-runs/${UUID.run}/retry`,
+    });
+  });
 });

@@ -13,7 +13,7 @@ import '../memory/product.css';
 type Props = {
   owner: string;
   request: AccountRequest;
-  onApplied: () => Promise<void>;
+  onApplied: (radarId?: string) => Promise<void>;
   onClose: () => void;
 };
 
@@ -167,7 +167,7 @@ export function PresetCatalogPanel({ owner, request, onApplied, onClose }: Props
           `Imported “${outcome.radarName}”: ${outcome.sourcesCreated} created, ${outcome.sourcesReused} reused, ${outcome.sourcesBound} bound.`,
         ),
       );
-      await onApplied();
+      await onApplied(outcome.radarId);
     } catch (err) {
       if (mounted.current) setError(message(err));
     } finally {

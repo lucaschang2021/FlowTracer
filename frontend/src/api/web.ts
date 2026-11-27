@@ -4,6 +4,7 @@ import type {
   BridgeStatus,
   CollectionQueued,
   CollectionRun,
+  CollectionRunPage,
   CollectionRunStatus,
   IntelligenceDetail,
   IntelligenceItem,
@@ -44,7 +45,9 @@ import type {
   OpportunityQuery,
   OpportunityRecommendation,
   OpportunityScore,
+  OpportunityScoreState,
   OpportunityStatus,
+  ScoringProvider,
   PresetApplyResult,
   PresetCatalog,
   PresetCatalogItem,
@@ -107,6 +110,8 @@ const OPPORTUNITY_RECOMMENDATIONS = new Set<OpportunityRecommendation>([
   'watch',
   'dismiss',
 ]);
+const OPPORTUNITY_SCORE_STATES = new Set<OpportunityScoreState>(['scored', 'unscored']);
+const SCORING_PROVIDERS = new Set<ScoringProvider>(['fake', 'openai_compatible']);
 const NOTIFICATION_STATUSES = new Set<NotificationStatus>(['unread', 'read']);
 const NOTIFICATION_PRIORITIES = new Set<NotificationPriority>(['normal', 'high', 'critical']);
 const NOTIFICATION_KINDS = new Set<NotificationKind>(['intelligence', 'opportunity']);
@@ -175,10 +180,16 @@ type RawCollectionRun = {
   id: string;
   source_id: string;
   status: CollectionRunStatus;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
   fetched_count: number;
   created_count: number;
   duplicate_count: number;
   failed_count: number;
+  analyzed_count?: number;
+  scored_opportunity_count?: number;
   error_code?: string | null;
   error_message?: string | null;
 };
@@ -295,6 +306,12 @@ type RawOpportunity = {
   created_at: string;
   updated_at: string;
   score: RawOpportunityScore | null;
+};
+
+type RawOpportunityPage = RawPage<RawOpportunity> & {
+  scored_count?: number;
+  unscored_count?: number;
+  scoring_provider?: ScoringProvider;
 };
 
 type RawActionPayload = {
@@ -674,10 +691,22 @@ function mapCollectionRun(raw: RawCollectionRun): CollectionRun {
     id: raw.id,
     sourceId: raw.source_id,
     status: raw.status,
+    startedAt: raw.started_at ?? null,
+    finishedAt: raw.finished_at ?? null,
+    createdAt: raw.created_at ?? null,
+    updatedAt: raw.updated_at ?? null,
     fetchedCount: raw.fetched_count,
     createdCount: raw.created_count,
     duplicateCount: raw.duplicate_count,
     failedCount: raw.failed_count,
+    ...(typeof raw.analyzed_count === 'number' && Number.isInteger(raw.analyzed_count) && raw.analyzed_count >= 0
+      ? { analyzedCount: raw.analyzed_count }
+      : {}),
+    ...(typeof raw.scored_opportunity_count === 'number' &&
+    Number.isInteger(raw.scored_opportunity_count) &&
+    raw.scored_opportunity_count >= 0
+      ? { scoredOpportunityCount: raw.scored_opportunity_count }
+      : {}),
     errorCode: raw.error_code ?? null,
     errorMessage: raw.error_message ?? null,
   };
@@ -1553,6 +1582,45 @@ export function createWebApi(options?: WebApiOptions) {
       return mapCollectionRun(data);
     },
 
+    async sourceRuns(sourceId: string, page = 1, pageSize = 5): Promise<CollectionRunPage> {
+      const source = canonicalUuid(sourceId, 'Source identity');
+      const [pageNum, size] = validatePagination(page, pageSize);
+      const { data } = await protectedJson<RawPage<RawCollectionRun>>(
+        'GET',
+        `sources/${source}/runs?page=${pageNum}&page_size=${size}`,
+        { expectedStatus: 200 },
+      );
+      if (!data || !Array.isArray(data.items) || !pageOk(data.page, data.page_size, data.total, data.items.length, pageNum, size)) {
+        throw localError('invalid_response', 'Backend returned an invalid CollectionRun page');
+      }
+      return {
+        items: data.items.map(mapCollectionRun),
+        page: data.page,
+        pageSize: data.page_size,
+        total: data.total,
+      };
+    },
+
+    async retryCollectionRun(runId: string): Promise<CollectionQueued> {
+      const run = canonicalUuid(runId, 'Collection run identity');
+      const { response, gen } = await protectedRaw('POST', `collection-runs/${run}/retry`);
+      if (response.status !== 202) {
+        if (!response.ok) throw remoteError(response);
+        throw localError('invalid_response', 'Backend returned an unexpected retry status', {
+          status: response.status,
+        });
+      }
+      const queued = parseJson<RawCollectionQueued>(response);
+      const childRunId = canonicalUuid(queued?.run_id, 'Collection run identity');
+      if (!COLLECTION_STATUSES.has(queued.status)) {
+        throw localError('invalid_response', 'Backend returned an invalid collection status');
+      }
+      if (generation !== gen) {
+        throw localError('stale_session', 'Session changed while request was in flight');
+      }
+      return { runId: childRunId, status: queued.status };
+    },
+
     async intelligence(input: IntelligenceQuery): Promise<IntelligencePage> {
       const [page, size] = validatePagination(input.page, input.pageSize);
       const radar = input.radarId ? canonicalUuid(input.radarId, 'Radar identity') : null;
@@ -1711,6 +1779,9 @@ export function createWebApi(options?: WebApiOptions) {
       if (input.deadlineAfter && input.deadline && Date.parse(input.deadlineAfter) > Date.parse(input.deadline)) {
         throw localError('invalid_input', 'Opportunity deadline window start must not be after deadline');
       }
+      if (input.scoreState && !OPPORTUNITY_SCORE_STATES.has(input.scoreState)) {
+        throw localError('invalid_input', 'Opportunity score state is outside the frozen contract');
+      }
       const params = new URLSearchParams({ page: String(page), page_size: String(size) });
       if (radarId) params.set('radar_id', radarId);
       if (input.status) params.set('status', input.status);
@@ -1719,18 +1790,28 @@ export function createWebApi(options?: WebApiOptions) {
       if (currency) params.set('currency', currency);
       if (input.deadline) params.set('deadline', input.deadline);
       if (input.deadlineAfter) params.set('deadline_after', input.deadlineAfter);
+      if (input.scoreState) params.set('score_state', input.scoreState);
 
-      const { data } = await protectedJson<RawPage<RawOpportunity>>('GET', `opportunities?${params.toString()}`, {
+      const { data } = await protectedJson<RawOpportunityPage>('GET', `opportunities?${params.toString()}`, {
         expectedStatus: 200,
       });
       if (!data || !Array.isArray(data.items) || !pageOk(data.page, data.page_size, data.total, data.items.length, page, size)) {
         throw localError('invalid_response', 'Backend returned an invalid opportunity page');
       }
+      const scoringProvider =
+        data.scoring_provider && SCORING_PROVIDERS.has(data.scoring_provider) ? data.scoring_provider : undefined;
       return {
         items: data.items.map(item => mapOpportunity(item, radarId ?? undefined)),
         page,
         pageSize: size,
         total: data.total,
+        ...(typeof data.scored_count === 'number' && Number.isInteger(data.scored_count) && data.scored_count >= 0
+          ? { scoredCount: data.scored_count }
+          : {}),
+        ...(typeof data.unscored_count === 'number' && Number.isInteger(data.unscored_count) && data.unscored_count >= 0
+          ? { unscoredCount: data.unscored_count }
+          : {}),
+        ...(scoringProvider ? { scoringProvider } : {}),
       };
     },
 

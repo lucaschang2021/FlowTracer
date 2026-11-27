@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
+import { isDesktopBridge } from '../../api/desktop';
 import type { BridgeError } from '../../api/desktop';
 import { usePreferences } from '../../app/Preferences';
 import { Icon } from '../../app/Icon';
@@ -27,10 +28,11 @@ export function AuthPanel({ available, origin, ready, busy, error, onAuthenticat
     setPassword('');
     await onAuthenticate(kind, { email: email.trim(), password: secret, displayName: displayName.trim() || undefined });
   };
+  const desktop = isDesktopBridge();
   return <section className="demo-login auth-panel" aria-labelledby="login-heading">
-    <span className="eyebrow">{t('真实账户 / 本机 API', 'REAL ACCOUNT / LOCAL API')}</span>
+    <span className="eyebrow">{desktop ? t('真实账户 / 本机服务', 'REAL ACCOUNT / LOCAL SERVICE') : t('真实账户 / 在线服务', 'REAL ACCOUNT / LIVE SERVICE')}</span>
     <h1 id="login-heading">{t('欢迎回来。', 'Welcome back.')}</h1>
-    <p>{t('默认连接本机 FlowTracer。凭据只交给原生桥。', 'Connect to local FlowTracer by default. Credentials go only to the native bridge.')}</p>
+    <p>{desktop ? t('默认连接本机 FlowTracer。凭据只交给原生桥。', 'Connect to local FlowTracer by default. Credentials go only to the native bridge.') : t('连接 FlowTracer 在线服务，同步你的雷达、公开来源与机会评估。', 'Connect to the FlowTracer live service to manage your Radars, sources, and opportunity evaluations.')}</p>
     <div className="auth-tabs" role="tablist" aria-label={t('账户操作', 'Account action')}>
       <button type="button" role="tab" aria-selected={kind === 'login'} onClick={() => setKind('login')}>{t('登录', 'Sign in')}</button>
       <button type="button" role="tab" aria-selected={kind === 'register'} onClick={() => setKind('register')}>{t('注册', 'Register')}</button>
@@ -43,7 +45,7 @@ export function AuthPanel({ available, origin, ready, busy, error, onAuthenticat
     </form>
     <div className="connection-state" role="status">
       <span className={`status-dot ${ready === true ? 'ready' : ready === false ? 'down' : ''}`}/>
-      {available ? ready === true ? t('本机 API 已就绪', 'Local API ready') : ready === false ? t('本机 API 未就绪', 'Local API not ready') : t('正在检查本机 API', 'Checking local API') : t('普通网页预览无法使用桌面桥', 'Desktop bridge unavailable in browser preview')}
+      {available ? ready === true ? t('服务已连接', 'Service connected') : ready === false ? t('服务未连接', 'Service unavailable') : t('正在连接服务…', 'Connecting to service…') : t('无法连接服务，请稍后重试', 'Service unavailable; please try again')}
       {origin && <small>{origin}</small>}
     </div>
     {error && <p className="auth-error" role="alert">{error.message}{error.requestId ? <small>Request ID: {error.requestId}</small> : null}</p>}

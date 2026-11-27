@@ -14,9 +14,11 @@
 
 * {
   box-sizing:border-box}
-body {
+html,body {
   margin:0;
-  min-width:960px}
+  min-width:0;
+  max-width:100%;
+  overflow-x:clip}
 button,input {
   font:inherit}
 button,a,input {
@@ -43,8 +45,10 @@ p,h1,h2,h3 {
 .app-shell {
   height:100dvh;
   min-height:640px;
+  width:100%;
+  max-width:100%;
   display:grid;
-  grid-template-rows:76px minmax(0,1fr) 68px;
+  grid-template-rows:minmax(76px,auto) minmax(0,1fr) minmax(68px,auto);
   overflow:hidden}
 .app-header {
   z-index:4;
@@ -53,6 +57,7 @@ p,h1,h2,h3 {
   justify-content:space-between;
   gap:24px;
   padding:0 28px;
+  min-width:0;
   background:linear-gradient(#050b14,#050d18);
   border-bottom:1px solid #263344a6}
 .brand {
@@ -89,13 +94,16 @@ p,h1,h2,h3 {
   display:flex;
   align-self:stretch;
   align-items:stretch;
-  gap:28px}
+  gap:28px;
+  min-width:0;
+  flex-shrink:1}
 .main-nav button {
   position:relative;
   padding:0 4px;
   font:14px var(--serif);
   letter-spacing:.055em;
-  color:#aab8c9}
+  color:#aab8c9;
+  white-space:nowrap}
 .main-nav button:hover {
   color:#f5edd8}
 .main-nav button[aria-current] {
@@ -112,7 +120,8 @@ p,h1,h2,h3 {
 .header-actions {
   display:flex;
   gap:13px;
-  align-items:center}
+  align-items:center;
+  flex-shrink:0}
 .demo-badge {
   border:1px solid #a68d5766;
   border-radius:20px;
@@ -146,6 +155,7 @@ p,h1,h2,h3 {
   outline-offset:-3px!important;
   touch-action:none;
   user-select:none;
+  cursor:grab;
   background:#050d18}
 .universe-backdrop {
   position:absolute;
@@ -641,16 +651,18 @@ p,h1,h2,h3 {
 
 @media(max-width:1200px) {
   .app-header {
-  padding-inline:20px;
-  gap:16px}
+  padding-inline:18px;
+  gap:14px}
 .brand-name {
-  font-size:16px}
+  font-size:16px;
+  letter-spacing:.2em}
 .brand-tagline {
   font-size:7px}
 .brand-mark {
-  width:41px}
+  width:40px;
+  height:46px}
 .main-nav {
-  gap:16px}
+  gap:14px}
 .main-nav button {
   font-size:12px}
 .header-actions {
@@ -659,5 +671,81 @@ p,h1,h2,h3 {
   font-size:8px;
   padding-inline:6px}
 .status-bar>div {
-  padding-inline:24px}
+  min-width:0;
+  padding-inline:18px}
+}
+
+@media(max-width:960px) {
+  .app-header {
+  padding:8px 14px;
+  gap:10px}
+.brand {
+  gap:8px}
+.brand-mark {
+  width:32px;
+  height:36px}
+.brand-name {
+  font-size:14px;
+  letter-spacing:.14em}
+.brand-tagline {
+  display:none}
+.main-nav {
+  gap:10px}
+.main-nav button {
+  padding:6px 4px;
+  font-size:12px}
+.main-nav button[aria-current]::after {
+  bottom:4px}
+.demo-badge {
+  display:none}
+.header-actions .icon-button {
+  width:34px;
+  height:34px}
+.status-bar>div {
+  flex:1 1 0;
+  min-width:0;
+  padding:6px 10px;
+  gap:8px}
+.stat-symbol {
+  font-size:20px}
+.status-bar strong {
+  font-size:15px}
+}
+
+@media(max-width:720px) {
+  .app-header {
+  flex-wrap:wrap;
+  row-gap:6px;
+  padding:10px 12px}
+.brand {
+  order:1}
+.header-actions {
+  order:2;
+  margin-left:auto}
+.main-nav {
+  order:3;
+  flex-basis:100%;
+  justify-content:space-between;
+  gap:4px;
+  border-top:1px solid #26334473;
+  padding-top:6px}
+.main-nav button {
+  padding:8px 6px;
+  font-size:12px}
+.main-nav button[aria-current]::after {
+  bottom:0}
+.status-bar {
+  flex-wrap:wrap;
+  padding:6px 8px}
+.status-bar>div {
+  flex:1 1 45%;
+  height:auto;
+  border-right:0;
+  padding:4px 8px}
+.utility-page {
+  padding:28px 16px}
+.setting-row {
+  flex-direction:column;
+  align-items:flex-start;
+  gap:12px}
 }

@@ -189,7 +189,12 @@ async def _run_downstream_stages(
             )
 
     try:
-        await dispatch_pending_opportunities(factory, opportunity_provider, settings)
+        await dispatch_pending_opportunities(
+            factory,
+            opportunity_provider,
+            settings,
+            batch_size=_MAX_INLINE_RAW_ITEMS,
+        )
     except Exception as exc:
         get_logger().warning(
             "vercel_inline_opportunity_eval_failed",

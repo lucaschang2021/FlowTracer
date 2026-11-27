@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, isDesktopBridge } from '../../api/desktop';
-import type { CollectionQueued, CollectionRun, SourceCreateInput, SourceFamily, SourcePage, SourceRecord } from '../../api/desktop';
+import type {
+  CollectionQueued,
+  CollectionRun,
+  CollectionRunPage,
+  SourceCreateInput,
+  SourceFamily,
+  SourcePage,
+  SourceRecord,
+} from '../../api/desktop';
 import { usePreferences } from '../../app/Preferences';
 import '../memory/product.css';
 
@@ -14,6 +22,9 @@ type Props = {
   onUnbind: (radar: string, source: string) => Promise<void>;
   onCollect: (source: string, key: string) => Promise<CollectionQueued>;
   onRun: (run: string, source: string) => Promise<CollectionRun>;
+  onSourceRuns?: (source: string) => Promise<CollectionRunPage>;
+  onRetryRun?: (runId: string) => Promise<CollectionQueued>;
+  onOpenOpportunities?: (radarId: string) => void;
 };
 
 const SOURCE_FAMILY_OPTIONS: Array<{ value: SourceFamily; zh: string; en: string }> = [
@@ -30,6 +41,69 @@ const SOURCE_FAMILY_OPTIONS: Array<{ value: SourceFamily; zh: string; en: string
 
 const terminal = new Set(['succeeded', 'partial', 'failed']);
 
+function formatRunTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  return new Date(ts).toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+function runTimestamp(run: CollectionRun): string {
+  return formatRunTime(run.finishedAt ?? run.updatedAt ?? run.startedAt ?? run.createdAt);
+}
+
+function formatRunStatus(status: CollectionRun['status'], t: (zh: string, en: string) => string): string {
+  switch (status) {
+    case 'queued':
+      return t('已排队 (queued)', 'Queued');
+    case 'running':
+      return t('采集中 (running)', 'Running');
+    case 'succeeded':
+      return t('已完成 (succeeded)', 'Succeeded');
+    case 'partial':
+      return t('部分入库 (partial)', 'Partial');
+    case 'failed':
+      return t('连接失败 (failed)', 'Failed');
+  }
+}
+
+function formatRunCounts(run: CollectionRun, t: (zh: string, en: string) => string): string {
+  if (run.status === 'failed' && run.fetchedCount === 0) {
+    return t('连接失败，本次未抓到条目', 'Connection failed before any entries were fetched');
+  }
+  const zh = [`抓取 ${run.fetchedCount} 条`, `入库 ${run.createdCount} 条`];
+  const en = [`Fetched ${run.fetchedCount}`, `ingested ${run.createdCount}`];
+  if (run.duplicateCount > 0) {
+    zh.push(`重复 ${run.duplicateCount} 条`);
+    en.push(`duplicates ${run.duplicateCount}`);
+  }
+  if (run.failedCount > 0 || run.status === 'partial') {
+    zh.push(`跳过 ${run.failedCount} 条`);
+    en.push(`skipped ${run.failedCount}`);
+  }
+  return t(zh.join('，'), en.join(', '));
+}
+
+function formatAnalysisLine(run: CollectionRun, t: (zh: string, en: string) => string): string | null {
+  if (!terminal.has(run.status)) {
+    return t('分析数量将在本次采集完成后按实际结果显示。', 'Analysis counts will appear once collection completes.');
+  }
+  if (run.status === 'failed' && run.createdCount === 0) return null;
+  const analyzed = run.analyzedCount ?? 0;
+  const scored = run.scoredOpportunityCount ?? 0;
+  return t(
+    `实际分析：已完成信号分析 ${analyzed} 条 · 已评分机会 ${scored} 条`,
+    `Actual analysis: ${analyzed} signals analyzed · ${scored} opportunities scored`,
+  );
+}
+
 export function SourceCollectPanel({
   radarId,
   radarName,
@@ -40,11 +114,15 @@ export function SourceCollectPanel({
   onUnbind,
   onCollect,
   onRun,
+  onSourceRuns,
+  onRetryRun,
+  onOpenOpportunities,
 }: Props) {
   const { t } = usePreferences();
   const showSourceFamily = !isDesktopBridge();
   const [all, setAll] = useState<SourceRecord[]>([]);
   const [bound, setBound] = useState<SourceRecord[]>([]);
+  const [latestRuns, setLatestRuns] = useState<Record<string, CollectionRun>>({});
   const [allPage, setAllPage] = useState(1);
   const [boundPage, setBoundPage] = useState(1);
   const [allTotal, setAllTotal] = useState(0);
@@ -73,6 +151,7 @@ export function SourceCollectPanel({
   const started = useRef(0);
   const delay = useRef(2000);
   const pollGeneration = useRef(0);
+  const runsGeneration = useRef(0);
   const polling = useRef(false);
   const activeRun = useRef<{ runId: string; sourceId: string } | null>(null);
   const intent = useRef<{ sourceId: string; key: string; retryable: boolean } | null>(null);
@@ -80,6 +159,8 @@ export function SourceCollectPanel({
   loadRef.current = onLoad;
   const runRef = useRef(onRun);
   runRef.current = onRun;
+  const sourceRunsRef = useRef(onSourceRuns);
+  sourceRunsRef.current = onSourceRuns;
 
   const focusable = () =>
     Array.from(
@@ -88,12 +169,33 @@ export function SourceCollectPanel({
       ) ?? [],
     );
 
+  const fetchLatestRuns = async (sources: SourceRecord[]) => {
+    const loader = sourceRunsRef.current;
+    if (!loader || !sources.length) return;
+    const generation = ++runsGeneration.current;
+    const settled = await Promise.allSettled(
+      sources.map(async source => {
+        const page = await loader(source.id);
+        return [source.id, page.items[0] ?? null] as const;
+      }),
+    );
+    if (!mounted.current || generation !== runsGeneration.current) return;
+    const next: Record<string, CollectionRun> = {};
+    for (const entry of settled) {
+      if (entry.status === 'fulfilled' && entry.value[1]) {
+        next[entry.value[0]] = entry.value[1];
+      }
+    }
+    setLatestRuns(prev => ({ ...prev, ...next }));
+  };
+
   const apply = (v: { all: SourcePage; bound: SourcePage }) => {
     setAll(v.all.items);
     setBound(v.bound.items);
     setAllTotal(v.all.total);
     setBoundTotal(v.bound.total);
     setSelected(v.all.items.find(x => !v.bound.items.some(y => y.id === x.id))?.id ?? '');
+    void fetchLatestRuns(v.bound.items);
   };
 
   useEffect(() => {
@@ -118,6 +220,7 @@ export function SourceCollectPanel({
       disposed = true;
       mounted.current = false;
       pollGeneration.current += 1;
+      runsGeneration.current += 1;
       polling.current = false;
       activeRun.current = null;
       if (timer.current !== null) clearTimeout(timer.current);
@@ -185,13 +288,13 @@ export function SourceCollectPanel({
     const v = await onLoad(radarId, a, b);
     if (mounted.current) apply(v);
   };
-  const pageTo = async (kind: 'all' | 'bound', value: number) => {
-    const a = kind === 'all' ? value : allPage;
-    const b = kind === 'bound' ? value : boundPage;
+  const pageTo = async (pageKind: 'all' | 'bound', value: number) => {
+    const a = pageKind === 'all' ? value : allPage;
+    const b = pageKind === 'bound' ? value : boundPage;
     setError('');
     try {
       await reload(a, b);
-      if (kind === 'all') setAllPage(value);
+      if (pageKind === 'all') setAllPage(value);
       else setBoundPage(value);
     } catch (e) {
       if (mounted.current) setError(message(e));
@@ -282,6 +385,7 @@ export function SourceCollectPanel({
         return;
       }
       setRun(value);
+      setLatestRuns(prev => ({ ...prev, [value.sourceId]: value }));
       setError('');
       if (terminal.has(value.status)) {
         activeRun.current = null;
@@ -326,10 +430,20 @@ export function SourceCollectPanel({
 
   const refreshRun = () => {
     const active = activeRun.current;
-    if (!active) return;
-    invalidatePoll(false);
-    const generation = pollGeneration.current;
-    void poll(active.runId, active.sourceId, generation);
+    if (active) {
+      invalidatePoll(false);
+      const generation = pollGeneration.current;
+      void poll(active.runId, active.sourceId, generation);
+      return;
+    }
+    if (!run) return;
+    void runRef.current(run.id, run.sourceId).then(value => {
+      if (!mounted.current) return;
+      setRun(value);
+      setLatestRuns(prev => ({ ...prev, [value.sourceId]: value }));
+    }).catch(e => {
+      if (mounted.current) setError(message(e));
+    });
   };
 
   const collect = async (sourceId: string) => {
@@ -367,13 +481,56 @@ export function SourceCollectPanel({
     }
   };
 
+  const retryFailedRun = async (sourceId: string, failedRunId: string) => {
+    if (collectPending.current || activeRun.current) return;
+    if (!onRetryRun) {
+      await collect(sourceId);
+      return;
+    }
+    collectPending.current = true;
+    setBusy(true);
+    setError('');
+    setCollectSource(sourceId);
+    try {
+      let queued: CollectionQueued;
+      try {
+        queued = await onRetryRun(failedRunId);
+      } catch (retryErr) {
+        const normalized = errorMessage(retryErr);
+        if (normalized.status === 409) {
+          queued = await onCollect(sourceId, crypto.randomUUID());
+        } else {
+          throw retryErr;
+        }
+      }
+      if (!mounted.current) return;
+      setRun({
+        id: queued.runId,
+        sourceId,
+        status: queued.status,
+        fetchedCount: 0,
+        createdCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+      });
+      await beginPoll(queued.runId, sourceId);
+    } catch (e) {
+      if (mounted.current) setError(message(e));
+    } finally {
+      collectPending.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+
   const unbound = all.filter(x => !bound.some(y => y.id === x.id));
+  const activeRunSource = run ? bound.find(s => s.id === run.sourceId) ?? all.find(s => s.id === run.sourceId) : null;
+  const activeAnalysisLine = run ? formatAnalysisLine(run, t) : null;
 
   return (
     <div className="radar-create-scrim" data-ui>
       <section
         ref={panel}
-        className="radar-create-panel"
+        className="radar-create-panel source-collect-panel"
         role="dialog"
         aria-modal="true"
         aria-labelledby="source-panel-title"
@@ -392,8 +549,8 @@ export function SourceCollectPanel({
         <h2 id="source-panel-title">{t('来源与采集', 'Sources and collection')}</h2>
         <p>
           {t(
-            `管理“${radarName}”的真实来源；创建与绑定是两个独立请求。`,
-            `Manage live sources for “${radarName}”; creation and binding are separate requests.`,
+            `管理“${radarName}”的真实来源；每次采集会分别列出抓取/入库/跳过条数与实际分析数量。`,
+            `Manage live sources for “${radarName}”; each run reports fetched/ingested/skipped totals separately from actual analysis counts.`,
           )}
         </p>
         {loading ? (
@@ -403,32 +560,69 @@ export function SourceCollectPanel({
             <section>
               <h3>{t('已绑定来源', 'Bound sources')}</h3>
               {bound.length ? (
-                bound.map(source => (
-                  <div className="setting-row" key={source.id}>
-                    <span>
-                      <strong>{source.name}</strong>
-                      <small>
-                        {source.sourceType.toUpperCase()}
-                        {source.sourceFamily ? ` · ${source.sourceFamily}` : ''} · {source.status}
-                        {source.sourceType === 'api' ? ` · ${t('旧类型，不支持手动采集', 'Legacy type; collection unavailable')}` : ''}
-                      </small>
-                    </span>
-                    <div className="button-row">
-                      <button
-                        className="text-button"
-                        disabled={busy || pollActive || source.sourceType === 'api'}
-                        onClick={() => void collect(source.id)}
-                      >
-                        {collectSource === source.id && intent.current?.retryable && error
-                          ? t('重试同次采集', 'Retry same collection')
-                          : t('手动采集', 'Collect now')}
-                      </button>
-                      <button className="text-button" disabled={busy} onClick={() => void bind(source.id, true)}>
-                        {t('解绑', 'Unbind')}
-                      </button>
+                bound.map(source => {
+                  const latest = latestRuns[source.id];
+                  const isFailed = latest?.status === 'failed';
+                  return (
+                    <div className="setting-row source-bound-row" key={source.id}>
+                      <span className="source-bound-info">
+                        <strong>{source.name}</strong>
+                        <small>
+                          {source.sourceType.toUpperCase()}
+                          {source.sourceFamily ? ` · ${source.sourceFamily}` : ''} · {source.status}
+                          {source.sourceType === 'api' ? ` · ${t('旧类型，不支持手动采集', 'Legacy type; collection unavailable')}` : ''}
+                        </small>
+                        {latest && isFailed && (
+                          <small className="source-run-failed">
+                            {t(
+                              `最近失败：${runTimestamp(latest)} · ${latest.errorCode ?? 'failed'}${latest.errorMessage ? `（${latest.errorMessage}）` : ''}`,
+                              `Last failed: ${runTimestamp(latest)} · ${latest.errorCode ?? 'failed'}${latest.errorMessage ? ` (${latest.errorMessage})` : ''}`,
+                            )}
+                          </small>
+                        )}
+                        {latest && !isFailed && (
+                          <small className="source-run-meta">
+                            {t(
+                              `最近采集（${runTimestamp(latest)}）：${formatRunCounts(latest, t)}`,
+                              `Last run (${runTimestamp(latest)}): ${formatRunCounts(latest, t)}`,
+                            )}
+                            {terminal.has(latest.status) &&
+                            (latest.analyzedCount !== undefined || latest.scoredOpportunityCount !== undefined)
+                              ? t(
+                                  ` · 信号分析 ${latest.analyzedCount ?? 0} 条 · 机会评分 ${latest.scoredOpportunityCount ?? 0} 条`,
+                                  ` · ${latest.analyzedCount ?? 0} analyzed · ${latest.scoredOpportunityCount ?? 0} scored`,
+                                )
+                              : ''}
+                          </small>
+                        )}
+                      </span>
+                      <div className="button-row">
+                        {isFailed && latest ? (
+                          <button
+                            className="text-button"
+                            disabled={busy || pollActive || source.sourceType === 'api'}
+                            onClick={() => void retryFailedRun(source.id, latest.id)}
+                          >
+                            {t('重试采集', 'Retry collection')}
+                          </button>
+                        ) : (
+                          <button
+                            className="text-button"
+                            disabled={busy || pollActive || source.sourceType === 'api'}
+                            onClick={() => void collect(source.id)}
+                          >
+                            {collectSource === source.id && intent.current?.retryable && error
+                              ? t('重试同次采集', 'Retry same collection')
+                              : t('手动采集', 'Collect now')}
+                          </button>
+                        )}
+                        <button className="text-button" disabled={busy} onClick={() => void bind(source.id, true)}>
+                          {t('解绑', 'Unbind')}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <p className="muted">{t('尚未绑定来源。', 'No sources are bound.')}</p>
               )}
@@ -455,25 +649,57 @@ export function SourceCollectPanel({
               )}
             </section>
             {run && (
-              <section aria-live="polite">
-                <h3>{t('最近采集运行', 'Latest collection run')}</h3>
-                <p>
-                  <code>{run.id}</code> · {run.status}
-                </p>
-                <p>
-                  {t(
-                    `抓取 ${run.fetchedCount} · 新建 ${run.createdCount} · 重复 ${run.duplicateCount} · 失败 ${run.failedCount}`,
-                    `Fetched ${run.fetchedCount} · created ${run.createdCount} · duplicates ${run.duplicateCount} · failed ${run.failedCount}`,
+              <section className="run-summary-card" aria-live="polite">
+                <h3>
+                  {t('最近采集运行', 'Latest collection run')}
+                  {activeRunSource ? ` · ${activeRunSource.name}` : ''}
+                </h3>
+                <p className="run-status-line">
+                  <span className={`opp-badge${run.status === 'failed' ? ' opp-badge-dismiss' : run.status === 'partial' ? ' opp-badge-review' : ' opp-badge-act_now'}`}>
+                    {formatRunStatus(run.status, t)}
+                  </span>
+                  {terminal.has(run.status) && (
+                    <small>
+                      {run.status === 'failed'
+                        ? t(`最近失败时间：${runTimestamp(run)}`, `Failed at: ${runTimestamp(run)}`)
+                        : t(`完成时间：${runTimestamp(run)}`, `Finished at: ${runTimestamp(run)}`)}
+                    </small>
                   )}
                 </p>
+                <p className="run-counts-line">{formatRunCounts(run, t)}</p>
+                {activeAnalysisLine && <p className="run-analysis-line">{activeAnalysisLine}</p>}
                 {run.errorCode && (
-                  <p>
+                  <p className="source-run-failed">
                     {run.errorCode}: {run.errorMessage}
                   </p>
                 )}
-                <button className="text-button" disabled={busy} onClick={refreshRun}>
-                  {t('查看最新状态', 'Check latest status')}
-                </button>
+                <div className="button-row run-actions">
+                  {run.status === 'failed' && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy || pollActive}
+                      onClick={() => void retryFailedRun(run.sourceId, run.id)}
+                    >
+                      {t('重试采集', 'Retry collection')}
+                    </button>
+                  )}
+                  {(run.status === 'succeeded' || run.status === 'partial') && onOpenOpportunities && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => {
+                        invalidatePoll();
+                        onOpenOpportunities(radarId);
+                      }}
+                    >
+                      {t('前往机会页查看 →', 'View opportunities →')}
+                    </button>
+                  )}
+                  <button type="button" className="text-button" disabled={busy} onClick={refreshRun}>
+                    {t('查看最新状态', 'Check latest status')}
+                  </button>
+                </div>
               </section>
             )}
             <section>

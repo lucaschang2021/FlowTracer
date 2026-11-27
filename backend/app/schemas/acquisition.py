@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -25,10 +27,28 @@ class CollectionRunResponse(BaseModel):
     created_count: int
     duplicate_count: int
     failed_count: int
+    analyzed_count: int = 0
+    scored_opportunity_count: int = 0
     error_code: str | None
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+    @classmethod
+    def from_run(
+        cls,
+        run: Any,
+        *,
+        analyzed_count: int = 0,
+        scored_opportunity_count: int = 0,
+    ) -> CollectionRunResponse:
+        base = cls.model_validate(run)
+        return base.model_copy(
+            update={
+                "analyzed_count": max(0, analyzed_count),
+                "scored_opportunity_count": max(0, scored_opportunity_count),
+            }
+        )
 
 
 class CollectionRunPage(BaseModel):

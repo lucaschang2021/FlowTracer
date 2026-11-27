@@ -2,9 +2,11 @@
 
 **面向高可信场景的双语（CN/EN）AI 情报与机会发现系统——聚焦政府政策、公共招投标、科研资助与行业信号，支持 Web SaaS 与 Tauri 2 桌面端双模运行，以原始证据留存、版本化变更追踪、确定性风控过滤与长期 `pgvector` 记忆为核心构建。**
 
-[10 分钟 0 元云部署](docs/CLOUD-FREE-DEPLOY.md) · [架构决策](docs/01-ARCHITECTURE-DECISIONS.md) · [后端开发](backend/DEVELOPMENT.md) · [阶段闸门](docs/CURRENT-GATE.md) · [English](#english)
+[打开 Web 公测](https://flowtracer-beta.vercel.app) · [部署指南](docs/CLOUD-FREE-DEPLOY.md) · [架构决策](docs/01-ARCHITECTURE-DECISIONS.md) · [后端开发](backend/DEVELOPMENT.md) · [验收记录](docs/CURRENT-GATE.md) · [English](#english)
 
-> **当前状态（诚实披露）：** 项目当前在 `feat/saas-web-mvp` 分支处于公开 Free Beta / Alpha 开发阶段（基于已验收的 `main@7751f39` 后端与桌面端基线构建）。尚未开放大规模公网生产运营与计费系统；基于成本与安全权衡，Dynamic/Advanced 无头浏览器采集（ACQ-1 WP-3）继续保持显式禁用（`BROWSER_DYNAMIC_ENABLED=False`，fail-closed）；插件体系（`PLUGIN-1`）保持 POST-v0.1 延后。本文所有数字、路径与能力边界均严格对应当前仓库已核实代码，无任何虚构线上指标。
+**第一次使用**　注册后，在官方模板中导入「美国联邦基金与政府采购雷达」，选择 Federal Register RSS，点击「手动采集」。在信号页查看原文，在机会页查看筛选结果。
+
+**2026-11-27 公测记录**　部署版本 `73df045` 使用 Vercel 同源前后端、Neon PostgreSQL 和 Upstash Redis。一次公网验收中，模板绑定 5 个来源，Federal Register 返回 200 条，其中 154 条入库，46 条因字段校验被跳过。该次 Grants.gov 请求连接失败。评分和向量默认使用模拟提供方，单次采集最多内联处理 20 条新原始记录。持续轮询、定时摘要与真实群机器人送达仍待公网验收。
 
 ---
 
@@ -23,7 +25,7 @@
    - 通过 [`ARCHITECTURE.toml`](ARCHITECTURE.toml) 与基于 AST 的 `backend/architecture_gate` 在 CI 强制执行 7 层依赖边界、禁止模块导入期外部 I/O 与基线零回归。
 5. **Web / Desktop 双模交付与 $0 云端部署包**
    - React 19 + Vite 双模适配层（[`frontend/src/api/web.ts`](frontend/src/api/web.ts) + [`frontend/src/api/desktop.ts`](frontend/src/api/desktop.ts)）在浏览器下走内存 Access Token + `sessionStorage` 单飞（single-flight）401 刷新，在 Tauri 下零改动保留原生 IPC。
-   - 内置 5 套官方双语 Radar 模板与 14 个中美欧及联合国公开政策/招标/基金源（`GET/POST /api/v1/presets`）、每日定时 Webhook 摘要、Free Beta 软配额（`FREE_BETA_MAX_*`），以及兼容 Neon/Supabase TLS、Upstash `rediss://` 和 Cloudflare Pages/Vercel 的单容器 UID-10001 云端运行器（[`backend/scripts/run_cloud_container.py`](backend/scripts/run_cloud_container.py) + [`render.yaml`](render.yaml)）。
+   - 内置 5 套官方双语 Radar 模板与 14 个中美欧及联合国公开政策/招标/基金源（`GET /api/v1/presets`, `POST /api/v1/presets/{preset_id}/apply`）、每日定时 Webhook 摘要、Free Beta 软配额（`FREE_BETA_MAX_*`），以及兼容 Neon/Supabase TLS、Upstash `rediss://` 和 Cloudflare Pages/Vercel 的单容器 UID-10001 云端运行器（[`backend/scripts/run_cloud_container.py`](backend/scripts/run_cloud_container.py) + [`render.yaml`](render.yaml)）。
 
 ---
 
@@ -86,21 +88,19 @@
 
 ## 快速开始
 
-### 路径 A：10 分钟 $0 云端部署（无需本地 Docker）
+### 路径 A：直接体验或自行部署
 
-通过 **Neon / Supabase（免费 PostgreSQL + pgvector）+ Upstash（免费 TLS Redis）+ Render / Koyeb（免费单容器 Docker）+ Cloudflare Pages / Vercel（免费静态前端）** 即可零成本上线完整 Web SaaS 与免费 Webhook 推送。
-
-完整逐步复制指南见 **[10 分钟 $0 云端上线指南](docs/CLOUD-FREE-DEPLOY.md)**。
+[打开公测](https://flowtracer-beta.vercel.app) 即可注册使用。自行部署可选与公测相同的 Vercel 同源架构，或运行独立容器及后台任务。[部署指南](docs/CLOUD-FREE-DEPLOY.md)
 
 ### 路径 B：本地开发（Docker Compose / Windows 一键脚本）
 
 **方式 1：SaaS Web MVP 本地栈（含 API + Worker + Beat + Postgres + Redis）**
 
-> **分支说明：** `infra/compose.saas.yaml`、`scripts/dev-web-mvp.ps1` 与 `render.yaml` 当前位于 `feat/saas-web-mvp` 分支（待合并至 `main`），克隆时请显式指定 `-b feat/saas-web-mvp`。
+以下本地启动步骤使用包含公测代码与部署配置的 `feat/vercel-zero-card`。
 > **安全要求：** `infra/compose.saas.yaml` 默认仅绑定本机回环地址（`127.0.0.1`）且拒绝缺失独立密钥的启动——必须提供唯一的 `JWT_SECRET`（≥ 32 字节，不得使用仓库公开示例值）与 `POSTGRES_PASSWORD`。
 
 ```bash
-git clone -b feat/saas-web-mvp https://github.com/lucaschang2021/FlowTracer.git
+git clone -b feat/vercel-zero-card https://github.com/lucaschang2021/FlowTracer.git
 cd FlowTracer
 
 # 生成本次部署专属密钥（切勿复用示例值）
@@ -172,6 +172,8 @@ FlowTracer/
 | `main` 前端 G1–G4 本地验收 | `7789fac` / `679b032` | Playwright 完整 UI **71/71 passed** + Windows `currentUser` NSIS 真实安装/启动/重开冒烟（[记录](frontend/RELEASE-CANDIDATE.md)） |
 | `feat/saas-web-mvp` Wave 1–3 独立复核 | `09809ec`、`ae8234f`、`8501c72` | 后端：`ruff`（172 文件）、`mypy --strict`（121 源文件）、`export_openapi.py --check`、`architecture_gate check`（`introduced=0, p0_total=0, resolved=29`）、`test_architecture_gate.py` **13/13**、`test_contract_freeze.py` **2/2**、Wave 2 合并离线 `pytest` **354/354**（+ 18 项离线 Opportunity 测试）、Wave 3 云运行时 `pytest` **36/36**。<br>前端：`tsc --noEmit`、`vitest` **37/37**、`vite build`（63 模块，产出 `dist/_redirects`）。 |
 
+**PostgreSQL 回归**　`c41645a` 使用 PostgreSQL 16 完成 7 项专项和 96 项既有回归，Webhook 使用模拟发送端。[详细验收记录](docs/CURRENT-GATE.md)
+
 ### 明确的能力边界与非目标
 
 - **无头浏览器禁用（fail-closed）**：ACQ-1 WP-3 Dynamic/Advanced Browser 保持 `disabled`，暂不抓取必须依赖反爬绕过或登录态渲染的站点。
@@ -185,7 +187,7 @@ FlowTracer/
 
 | 文档 | 说明 |
 | --- | --- |
-| [10 分钟 $0 云端上线指南](docs/CLOUD-FREE-DEPLOY.md) | Neon + Upstash + Render/Koyeb + Cloudflare Pages/Vercel 完整部署与冒烟清单 |
+| [云部署指南](docs/CLOUD-FREE-DEPLOY.md) | Vercel 同源公测与分离部署、依赖配置和健康检查 |
 | [架构决策记录（ADR）](docs/01-ARCHITECTURE-DECISIONS.md) | 领域模型、存储选型、安全约束与系统演化决策 |
 | [架构治理规范](docs/ARCHITECTURE-GOVERNANCE.md) | 7 层依赖模型与 `ARCHITECTURE.toml` 门禁规则说明 |
 | [当前阶段闸门](docs/CURRENT-GATE.md) | 仓库治理状态与历史验收里程碑 |
@@ -204,9 +206,11 @@ FlowTracer/
 
 **A bilingual (CN/EN) AI Intelligence & Opportunity Discovery System for high-trust workflows—tracking government policies, public tenders/procurement, research grants, and industry signals across both Web SaaS and Tauri 2 Desktop, built on raw evidence preservation, versioned change tracking, deterministic risk/eligibility filtering, and long-term `pgvector` Memory.**
 
-[10-Min $0 Cloud Deploy](docs/CLOUD-FREE-DEPLOY.md) · [Architecture Decisions](docs/01-ARCHITECTURE-DECISIONS.md) · [Backend Guide](backend/DEVELOPMENT.md) · [Phase Gate](docs/CURRENT-GATE.md) · [中文](#flowtracer)
+[Open the web beta](https://flowtracer-beta.vercel.app) · [Deployment guide](docs/CLOUD-FREE-DEPLOY.md) · [Architecture decisions](docs/01-ARCHITECTURE-DECISIONS.md) · [Acceptance record](docs/CURRENT-GATE.md) · [中文](#flowtracer)
 
-> **Honest Project Status:** FlowTracer is currently in public Free Beta / Alpha development on branch `feat/saas-web-mvp` (built on the accepted `main@7751f39` backend and desktop baseline). Large-scale public-internet operations and billing are not yet launched. Dynamic/Advanced headless browser acquisition (ACQ-1 WP-3) remains explicitly `disabled` (fail-closed) by deliberate cost and security trade-off, and `PLUGIN-1` remains POST-v0.1 deferred. Every version, file path, test count, and boundary below reflects verified repository facts only.
+**Try the public beta.** Register, import the US federal grants and procurement preset, then manually collect the Federal Register RSS feed. Open a signal to inspect its source or browse the resulting opportunities.
+
+**Public beta run, 2026-11-27.** The Vercel deployment at `73df045` serves the web client and API on one origin, with Neon PostgreSQL and Upstash Redis. The preset bound five sources. Federal Register returned 200 entries, of which 154 were stored and 46 skipped during validation. The Grants.gov request failed to connect in that run. AI and embeddings default to fake providers. Inline processing covers up to 20 new raw items per collection. Scheduled polling, daily digests and delivery to a real group webhook still need public end-to-end verification.
 
 ### Core Engineering Highlights
 
@@ -218,7 +222,7 @@ FlowTracer/
   - SSRF-safe 6-platform free Webhook push (`feishu`, `dingtalk`, `wecom`, `slack`, `discord`, `generic`) with masked config (`GET /api/v1/webhooks/config` never echoes raw secret URLs).
   - Tauri 2 production CSP `connect-src 'none'` with a memory-only native Rust auth bridge.
 - **Executable Architecture Governance:** [`ARCHITECTURE.toml`](ARCHITECTURE.toml) + AST-based `backend/architecture_gate` enforcing 7-layer dependency rules, zero import-time external I/O, and no-regression baselines.
-- **Dual-Mode Delivery & $0 Cloud Pack:** React 19 + Vite dual-mode client ([`frontend/src/api/web.ts`](frontend/src/api/web.ts) + [`frontend/src/api/desktop.ts`](frontend/src/api/desktop.ts)), 5 official bilingual Radar templates & 14 public CN/EN sources (`GET/POST /api/v1/presets`), scheduled daily webhook digests, Free Beta soft quotas, and single-container UID-10001 cloud runner ([`backend/scripts/run_cloud_container.py`](backend/scripts/run_cloud_container.py) + [`render.yaml`](render.yaml)) supporting Neon/Supabase verified TLS, Upstash `rediss://`, and Cloudflare Pages / Vercel SPA hosting.
+- **Dual-Mode Delivery & $0 Cloud Pack:** React 19 + Vite dual-mode client ([`frontend/src/api/web.ts`](frontend/src/api/web.ts) + [`frontend/src/api/desktop.ts`](frontend/src/api/desktop.ts)), 5 official bilingual Radar templates & 14 public CN/EN sources (`GET /api/v1/presets`, `POST /api/v1/presets/{preset_id}/apply`), scheduled daily webhook digests, Free Beta soft quotas, and single-container UID-10001 cloud runner ([`backend/scripts/run_cloud_container.py`](backend/scripts/run_cloud_container.py) + [`render.yaml`](render.yaml)) supporting Neon/Supabase verified TLS, Upstash `rediss://`, and Cloudflare Pages / Vercel SPA hosting.
 
 ### Technology Stack
 
@@ -233,13 +237,15 @@ FlowTracer/
 
 ### Quick Start
 
-1. **Path A — 10-Minute $0 Cloud Deployment (No Local Docker):** Follow [docs/CLOUD-FREE-DEPLOY.md](docs/CLOUD-FREE-DEPLOY.md) using Neon/Supabase (Postgres + `pgvector`), Upstash (TLS Redis), Render Blueprint (`render.yaml`) or Koyeb (single 512 MiB Docker container), and Cloudflare Pages / Vercel.
+1. **Hosted beta or self-hosting.** [Open FlowTracer](https://flowtracer-beta.vercel.app) or follow the [deployment guide](docs/CLOUD-FREE-DEPLOY.md) for the same-origin Vercel setup and the separate container option.
 2. **Path B — Local Development:**
-   - Clone the Beta branch (`infra/compose.saas.yaml`, `scripts/dev-web-mvp.ps1`, and `render.yaml` currently live on `feat/saas-web-mvp` until merged into `main`): `git clone -b feat/saas-web-mvp https://github.com/lucaschang2021/FlowTracer.git && cd FlowTracer`.
+   - Clone the deployment branch: `git clone -b feat/vercel-zero-card https://github.com/lucaschang2021/FlowTracer.git && cd FlowTracer`.
    - Backend stack (`infra/compose.saas.yaml` binds loopback `127.0.0.1` by default and refuses to start without unique secrets): export unique `JWT_SECRET` (32+ bytes, never the checked-in example value) and `POSTGRES_PASSWORD`, then run `docker compose -f infra/compose.saas.yaml up -d --build postgres redis`, `alembic upgrade head`, and `up -d --build api worker beat` (or on Windows run `powershell -ExecutionPolicy Bypass -File scripts/dev-web-mvp.ps1`, which generates unique local secrets automatically; the classic 4-service stack remains in `infra/compose.yaml`).
    - Frontend dev server (port `1420` with `/api` proxy to `127.0.0.1:8000`): `cd frontend && npm ci && npm run dev`.
 
 ### Verification Evidence & Known Boundaries
+
+- **PostgreSQL regression at `c41645a`.** Seven targeted cases and 96 existing regression cases passed on PostgreSQL 16 with a simulated webhook sender. [Acceptance record](docs/CURRENT-GATE.md)
 
 - **`main` Baseline Acceptance:** Backend commit `0115529` passed **504 tests / 89.49% coverage** ([acceptance record](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)); Frontend G1–G4 local acceptance passed **71/71 Playwright UI tests** plus Windows NSIS install/launch/reopen smoke ([release candidate](frontend/RELEASE-CANDIDATE.md)).
 - **`feat/saas-web-mvp` Wave 1–3 Independent Verification (`09809ec`, `ae8234f`, `8501c72`):** Backend `ruff` (172 files), `mypy --strict` (121 source files), `export_openapi.py --check`, `architecture_gate check` (`introduced=0, p0_total=0, resolved=29`), `test_architecture_gate.py` **13/13**, `test_contract_freeze.py` **2/2**, Wave 2 combined offline `pytest` **354/354** (+ 18 offline opportunity tests), and Wave 3 cloud runtime `pytest` **36/36**; Frontend `tsc --noEmit`, `vitest` **37/37**, and `vite build` (63 modules, including `dist/_redirects`).

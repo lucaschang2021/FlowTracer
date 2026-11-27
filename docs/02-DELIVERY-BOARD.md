@@ -1,6 +1,16 @@
 # FlowTracer Alpha v0.1 交付看板
 
-## 当前阶段
+## Web 公测 · 2026-11-27
+
+| 交付项 | 版本与证据 |
+| --- | --- |
+| Web SaaS 功能基线 | `c41645a`，PostgreSQL 专项与回归共 103 项通过。[验收记录](CURRENT-GATE.md) |
+| 公网 Web 构建 | `73df045`，Vercel 同源前后端，Neon 与 Upstash。[体验公测](https://flowtracer-beta.vercel.app) |
+| 手动采集 | 公测回报显示 Federal Register 200 条中 154 条入库。Grants.gov 本次连接失败。 |
+| 后续公网验收 | 定时采集、每日摘要、真实群机器人送达和长周期稳定性。 |
+| 桌面 G4 | PR #89 已合并，合并提交 `7751f39`。 |
+
+## 桌面 Alpha 阶段历史快照
 
 **M0：架构初步冻结 — 已完成**
 

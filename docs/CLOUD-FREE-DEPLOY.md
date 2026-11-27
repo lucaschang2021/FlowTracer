@@ -1,10 +1,18 @@
-# FlowTracer $0 云端 10 分钟上线指南 / 10-Minute $0 Cloud Launch Runbook
+# FlowTracer 云部署指南 / Cloud deployment guide
 
-> **无需本地 Docker Desktop，0 美元上线完整 FlowTracer Web SaaS（政策 / 招投标 / 科研基金情报雷达 + 免费 Webhook 推送）。**
->
-> **English Summary:** Deploy FlowTracer Free Beta Web SaaS in ~10 minutes at **$0/month** with zero local Docker: **Cloudflare Pages** (or **Vercel**) hosts the static Vite SPA (`frontend/public/_redirects` / `frontend/vercel.json`), **Neon** (or **Supabase**) provides free PostgreSQL + `pgvector`, **Upstash** provides free TLS Redis (`rediss://`), and **Render** (or **Koyeb**) runs a single free 512 MiB Docker container via `python scripts/run_cloud_container.py` (`AUTO_MIGRATE=true`, `EMBEDDED_WORKER=true`, Celery `--pool=solo`).
+## 公测使用的 Vercel 同源部署
 
----
+[Web 公测](https://flowtracer-beta.vercel.app) 使用 `feat/vercel-zero-card` 的 `73df045`。浏览器和 API 共用域名，`/api/*` 路由到 FastAPI，其余页面由 Vite 提供。
+
+1. 从仓库根目录导入 Vercel 项目，使用根 [vercel.json](../vercel.json) 定义的两个服务。保留前端默认的相对 API 地址。
+2. 连接支持 pgvector 的 Neon PostgreSQL 和 Upstash Redis。为后端提供 `DATABASE_URL_UNPOOLED` 或 `DATABASE_URL`、TLS `REDIS_URL` 和独立随机 `JWT_SECRET`。密钥存入部署环境。首次请求在启用 `AUTO_MIGRATE` 时执行带锁迁移，目标为 `20261125_0011`。
+3. 部署后查看 [存活检查](https://flowtracer-beta.vercel.app/api/v1/health/live) 和 [就绪检查](https://flowtracer-beta.vercel.app/api/v1/health/ready)。自建实例使用自己的域名，确认数据库与 Redis 均就绪，再测试注册和手动采集。
+
+默认使用模拟 AI 和向量提供方。手动采集在函数内有界执行。此配置未包含定时轮询或每日摘要触发器。免费层用量和费用取决于各自账户。
+
+**English.** Import the repository root with its two-service Vercel configuration. Supply the backend with a pgvector-enabled PostgreSQL URL, a TLS Redis URL and a private JWT signing secret. Verify both health endpoints before exercising manual collection. The sections below describe the alternative split deployment with a standalone backend container.
+
+## 分离部署备选方案 / Separate container and static frontend
 
 ## 0. $0 免费架构总览 / Zero-Cost Architecture
 

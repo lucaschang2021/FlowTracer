@@ -34,6 +34,7 @@ from app.models.entities import (
 )
 from app.services.cleaning import PIPELINE_VERSION
 from app.services.events import EventPublisher, build_event, publish_safely
+from app.services.saas_quotas import enforce_daily_analysis_quota
 
 ANALYSIS_BUDGET_SECONDS = 90.0
 RUNNING_STALE_AFTER = timedelta(minutes=10)
@@ -87,7 +88,9 @@ def validate_output(content: str, categories: tuple[str, ...]) -> AnalysisOutput
 
 
 async def _claim_analysis(
-    factory: async_sessionmaker[AsyncSession], analysis_id: UUID
+    factory: async_sessionmaker[AsyncSession],
+    analysis_id: UUID,
+    settings: Settings | None = None,
 ) -> ClaimedAnalysis | None:
     async with factory() as session:
         row = (
@@ -101,6 +104,25 @@ async def _claim_analysis(
         ).one_or_none()
         if row is None or row.Analysis.status != AnalysisStatus.PENDING:
             await session.rollback()
+            return None
+        try:
+            await enforce_daily_analysis_quota(
+                session, user_id=row.Radar.user_id, settings=settings, additional=1
+            )
+        except AppError as exc:
+            row.Analysis.status = AnalysisStatus.FAILED
+            row.Analysis.error_code = exc.code
+            row.Analysis.error_message = exc.message[:500]
+            row.Analysis.updated_at = datetime.now(UTC)
+            await _sync_document(session, row.Document.id)
+            await session.commit()
+            get_logger().warning(
+                "analysis_quota_exceeded",
+                message=exc.message,
+                analysis_id=str(row.Analysis.id),
+                radar_id=str(row.Radar.id),
+                error_code=exc.code,
+            )
             return None
         claimed_at = datetime.now(UTC)
         row.Analysis.status = AnalysisStatus.RUNNING
@@ -266,7 +288,7 @@ async def run_analysis(
     *,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> bool:
-    claimed = await _claim_analysis(factory, analysis_id)
+    claimed = await _claim_analysis(factory, analysis_id, settings)
     if claimed is None:
         return False
     started = time.monotonic()

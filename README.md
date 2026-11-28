@@ -1,359 +1,255 @@
 # FlowTracer
 
-**面向个人的桌面 AI 情报系统：从持续采集、可追踪分析到长期 Memory，帮助用户从信息流中发现并沉淀高价值内容。**
+**面向高可信场景的双语（CN/EN）AI 情报与机会发现系统——聚焦政府政策、公共招投标、科研资助与行业信号，支持 Web SaaS 与 Tauri 2 桌面端双模运行，以原始证据留存、版本化变更追踪、确定性风控过滤与长期 `pgvector` 记忆为核心构建。**
 
-[当前闸门](docs/CURRENT-GATE.md) · [交付看板](docs/02-DELIVERY-BOARD.md) · [Backend 开发](backend/DEVELOPMENT.md) · [English](#english)
+[打开 Web 公测](https://flowtracer-beta.vercel.app) · [部署指南](docs/CLOUD-FREE-DEPLOY.md) · [架构决策](docs/01-ARCHITECTURE-DECISIONS.md) · [后端开发](backend/DEVELOPMENT.md) · [验收记录](docs/CURRENT-GATE.md) · [English](#english)
 
-> **Alpha 状态：** FlowTracer v0.1 后端 Static/Native 主链已完成独立验收，达到 **READY_FOR_FRONTEND（后端交接就绪）**；产品尚未发布。精确代码提交 `01155294f151cb1c453ddbaf8af6ed34ef3228c1` 的 504 项测试、89.49% 覆盖率及运行/迁移证据见 [独立验收记录](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)。WP-3 Browser 仍 disabled/deferred（R3 BLOCKED）；PLUGIN-1 为 POST-v0.1/deferred。Frontend G1–G3 已完成本地产品验收（代码 `7789fac`，完整 UI 69/69）；G4 已本地验收（代码 `679b032`、UI 71/71、NSIS 安装/启动/重开），尚待合并；Integration 与 Release 未完成。详见 [G3 验收记录](docs/FE-001-G3-ADMISSION.md)。交付入口见 [交付包说明书](docs/70-ACQ1-DELIVERY-PACKAGE.md)。
+**第一次使用**　注册后，在官方模板中导入「美国联邦基金与政府采购雷达」，选择 Federal Register RSS 或「NSF 即将截止资助项目 (RSS)」点击「手动采集」。在信号页查看原文，在机会页默认先浏览已评分卡片、推荐理由与原文链接。
 
-## 中文
+**2026-11-27/28 公测记录**　公测站当前部署 `deda16f`（Vercel 同源双服务 + Neon PostgreSQL + Upstash Redis，自动迁移至 `20261127_0012`）。线上已验收：注册与刷新恢复会话、星图空白平移/阻尼缩放/双击聚焦、窄屏无横向滚动、Federal Register 手动采集（抓取 200 条、入库 154 条、跳过 46 条）、以及替换永久失效 Grants.gov RSS 后的官方「NSF 即将截止资助项目 (RSS)」（4 抓 / 4 入库 / 4 信号分析 / 4 即时评分，`succeeded`）。已上线个人微信（Server酱 / PushPlus）与 6 平台群机器人配置界面，并在 Vercel 激活 `scheduled-collect`（每 4 小时）与 `daily-digest`（每日 08:30 CST）定时任务。`CRON_SECRET` 生效实测、真实大模型评分对照、真实微信/群机器人送达及 SAM.gov 收尾异常排查仍待公网验收。
 
-### 产品定位
+---
 
-FlowTracer 让用户通过核心领域对象 **Radar** 定义关注目标，并绑定 RSS 或单页 URL 信息源。后端持续采集内容，保留原始证据，完成清洗、去重、AI 分类、摘要、评分和成本审计，再逐步将高价值情报沉淀为可检索的个人 Memory。
+## 核心工程亮点（为什么不是简单的 LLM 套壳）
 
-Radar 是 FlowTracer 的核心领域对象，不是项目名称。项目正式名称始终为 **FlowTracer**。
+1. **可溯源证据链与版本化变更情报**
+   - `RawItem` 保留抓取原始证据 → 全局 `Document` 确定性去重 → `AcquisitionSnapshot` 记录内容指纹与版本演化（主动捕获招标更正、延期、终止与政策修订）→ 版本化 `Opportunity` 评分与**严格只读行动复核清单**（强约束 `requires_human_approval=true`，绝不代用户执行投标、申报、报价或付款）。
+2. **确定性规则内核 + 可审计 AI 分析**
+   - 评分采用 `Decimal` 精确加权计算，杜绝浮点漂移；在既有 `freelance-v1` 之外内置 `policy-tender-grant-v1` 确定性硬过滤策略（识别已过期截止时间、中英文已截止/终止/撤回公告、预算与币种下限、地区与资质关键词硬性排除），所有模型调用均通过 `AIUsageRecord` 记录 token 与成本审计。
+3. **纵深安全防御（Defense-in-Depth）**
+   - **安全抓取器**：[`backend/app/services/safe_fetcher.py`](backend/app/services/safe_fetcher.py) 实施自定义 IP 绑定与逐跳校验，阻断 SSRF、DNS Rebinding、非公开地址、非法重定向与解压炸弹。
+   - **零外部依赖有界 PDF 解析**：[`backend/app/services/pdf_parser.py`](backend/app/services/pdf_parser.py) 仅用 Python 标准库提取政策/招标 PDF 文本，强制 `<= 5 MiB`、`<= 200` 页与流/累计 `zlib` 解压上限，加密或超限文件一律 fail-closed。
+   - **脱敏 Webhook 推送**：支持个人微信（Server酱 `serverchan` / PushPlus `pushplus`）、企业微信、飞书、钉钉、Slack、Discord 与通用 HTTPS 共 8 个免费通道（SSRF 校验 + IPv4 优先 + 禁止重定向），`GET /api/v1/webhooks/config` 仅返回脱敏目标（如 `https://open.feishu.cn/...abcd`），绝不回显或日志打印原始密钥链接。
+   - **桌面端隔离**：Tauri 2 生产环境强制 CSP `connect-src 'none'`，所有鉴权令牌仅驻留原生 Rust 内存桥，不落盘浏览器存储。
+4. **可执行的架构治理（Architecture Gate）**
+   - 通过 [`ARCHITECTURE.toml`](ARCHITECTURE.toml) 与基于 AST 的 `backend/architecture_gate` 在 CI 强制执行 7 层依赖边界、禁止模块导入期外部 I/O 与基线零回归。
+5. **Web / Desktop 双模交付与 $0 云端部署包**
+   - React 19 + Vite 双模适配层（[`frontend/src/api/web.ts`](frontend/src/api/web.ts) + [`frontend/src/api/desktop.ts`](frontend/src/api/desktop.ts)）在浏览器下走内存 Access Token + `sessionStorage` 单飞（single-flight）401 刷新，在 Tauri 下零改动保留原生 IPC。
+   - 内置 5 套官方双语 Radar 模板与 14 个中美欧及联合国公开政策/招标/基金源（`GET /api/v1/presets`, `POST /api/v1/presets/{preset_id}/apply`）、每日定时 Webhook 摘要、Free Beta 软配额（`FREE_BETA_MAX_*`），以及兼容 Neon/Supabase TLS、Upstash `rediss://` 和 Cloudflare Pages/Vercel 的单容器 UID-10001 云端运行器（[`backend/scripts/run_cloud_container.py`](backend/scripts/run_cloud_container.py) + [`render.yaml`](render.yaml)）。
 
-### Alpha v0.1 进度
+---
 
-| 阶段 | 状态 | 已合并或当前范围 |
-| --- | --- | --- |
-| BE-1 | 已完成 | FastAPI/Celery 骨架、健康检查、迁移与本地基础设施 |
-| BE-2 | 已完成 | 数据模型、认证与用户接口 |
-| BE-3 | 已完成 | Radar/Source 管理、绑定与 URL 规范化 |
-| BE-4 | 已完成 | RSS/URL 受控采集、调度、运行记录与 RawItem |
-| BE-5 | 已完成 | 内容清洗、Document 去重、AI 分析、评分、成本审计与 Intelligence API |
-| BE-6 | 已完成 | 确定性切块、Embedding、pgvector HNSW 检索、Bookmark 与 Memory Search |
-| BE-7 | 已完成 | Notification、WebSocket 在线事件、CollectionRun retry 与恢复补偿，含 Analysis retry 回归 |
-| BE-8 | 已完成 | 离线 Alpha 闭环、稳定化、OpenAPI 快照冻结、运行文档与前端交接材料 |
-| ACQ-1 Preflight / Contract Freeze | 已完成 | 工程盘点、采集与安全契约、分工作包交付计划已合并；契约冻结不代表后续能力已实现 |
-| ACQ-1 WP-1 Admission / Addendum | 已完成 | PR #31 / #32 已合并，Source Profile 与 Policy 精确契约已冻结 |
-| ACQ-1 WP-1 | 已完成 | PR #33 已验收合并：Source Profile、采集状态/Attempt、lease/heartbeat/stale recovery 与安全策略内核 |
-| ACQ-1 WP-2 | 已完成 | PR #39 已验收合并：统一静态 Adapter、无网络 Scrapling parser、quality v1、通用 family extractor 与解析证据 |
-| ACQ-1 WP-3（Browser） | 未准入（fail-closed） | Dynamic/Advanced Browser 保持 disabled（`BROWSER_DYNAMIC_ENABLED=False`）；R3 真实执行 BLOCKED；R3 离线增量位于分支 `feat/acq1-r3-fail-closed-offline`（未合并） |
-| ACQ-1 WP-4..WP-8 | 完成并通过独立后端验收 | Static/Native Router、受控发现、变更情报、Opportunity 与整链 E2E；独立结果 504 tests / 89.49% coverage，见 [验收记录](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)；**READY_FOR_FRONTEND** |
-| PLUGIN-1 | POST-v0.1 / deferred | 不在 Alpha v0.1 关键路径，不构成 Frontend 前置依赖；尚未实现，未形成正式准入或架构基线 |
-| Frontend G1–G3 | 已验收 | 真实桌面产品链、Galaxy/布局、Memory/Opportunity/通知；代码 `7789fac`，UI 69/69 |
-| Frontend G4 | 本地验收完成，尚待合并 | 代码 `679b032`、71 UI、NSIS 安装/启动/退出/重开；见 [G4 记录](docs/FE-001-G4-ADMISSION.md) |
-| Integration / Release | 待完成 | 集成、Alpha 发布及后续应用内教程 |
-
-已实现能力以已合并代码和精确验收证据为准；阶段门禁见[当前闸门](docs/CURRENT-GATE.md)和[交付看板](docs/02-DELIVERY-BOARD.md)。开放中的 PR、准入许可和计划能力不视为已实现；PLUGIN-1 为 POST-v0.1 / deferred，不参与 Alpha v0.1 准入顺序。
-
-### 核心数据闭环
+## 系统架构与数据流水线
 
 ```text
-用户注册/登录                         ✅ BE-2 已完成
-  → 创建 Radar 与配置 RSS/URL Source  ✅ BE-3 已完成
-  → 受控后台采集与原始证据保存         ✅ BE-4 已完成
-  → 清洗、去重、AI 摘要/分类/评分      ✅ BE-5 已完成
-  → 文档切块、向量化与 Memory Search   ✅ BE-6 已完成
-  → Notification、WebSocket 与运行重试 ✅ BE-7 已完成
-  → Tauri 桌面信息流与知识库           ✅ G1–G3 本地验收；安装候选本地验收完成；集成/发布待完成
++----------------------------------+      +------------------------------------+
+| Web SaaS (Cloudflare / Vercel)   |      | Tauri 2 Desktop (Windows NSIS)     |
+| React 19 + Vite · web.ts fetch   |      | CSP connect-src 'none' · Rust IPC  |
++----------------+-----------------+      +-----------------+------------------+
+                 | HTTPS + Strict CORS                      | Native Bridge
+                 +--------------------+---------------------+
+                                      v
++------------------------------------------------------------------------------+
+| FastAPI (/api/v1 REST + /api/v1/ws) + Celery Worker / Beat                   |
+| Auth (Argon2 + JWT) · Presets · Masked Webhooks · Soft Quotas · OpenAPI      |
++-----------+------------------------------------------------------+-----------+
+            |                                                      |
+            v                                                      v
++-----------------------+                             +------------------------+
+| Acquisition & Parsing |                             | PostgreSQL 16          |
+| - Safe Fetcher (SSRF) |                             | + pgvector (HNSW)      |
+| - RSS / Scrapling     |                             | - RawItem / Document   |
+| - Bounded PDF Parser  |                             | - AcquisitionSnapshot  |
+| - WP-3 Browser: OFF   |                             | - Analysis / Memory    |
++-----------+-----------+                             | - Opportunity / Scores |
+            |                                         | - UserWebhookConfig    |
+            v                                         +-----------+------------+
++----------------------------------------+                        |
+| Deterministic Policy + Auditable AI    |                        |
+| - policy-tender-grant-v1 / freelance   |                        |
+| - Decimal scoring + AIUsageRecord      |                        |
+| - Read-only action checklist           |                        |
++-----------+----------------------------+                        |
+            |                                                     |
+            +------------------------+----------------------------+
+                                     v
+           +----------------------------------------------------+
+           | Redis 7.4 (Upstash TLS rediss:// or Local)         |
+           | Memory Search · In-App Notifications · Free 8-Way  |
+           | Webhooks (ServerChan/PushPlus/WeCom/Feishu/etc.)   |
+           +----------------------------------------------------+
 ```
 
-### 当前已实现
+---
 
-- 版本化 FastAPI REST API、统一错误响应、请求追踪、健康检查和 Celery 后台任务基础设施。
-- PostgreSQL + pgvector 数据层、SQLAlchemy 2.x Async、Alembic 迁移和 Redis 任务基础设施。
-- 用户注册、登录、Token 生命周期和用户资料接口。
-- Radar/Source CRUD、所有权隔离、软删除、启停、绑定及确定性 URL 规范化。
-- RSS 与单页 URL 的受控采集、调度、幂等、去重、运行状态和 RawItem 查询。
-- 确定性清洗、全局 Document 去重、版本化 AI 分析、四维评分、成本审计、恢复任务和 Intelligence 查询接口。
-- 确定性切块、Embedding、pgvector HNSW 检索、Bookmark 与 Memory Search。
+## 技术栈
 
-- Notification 阈值/优先级判定、分页与已读接口、用户隔离的 WebSocket 在线事件，以及 CollectionRun retry、Analysis retry 和遗漏任务补偿。
-- BE-8 离线闭环验收、OpenAPI 快照冻结、运行文档与前端交接材料；交接材料完成不等于 Frontend 已准入。
-- ACQ-1 WP-1 的严格 `acq-source-v1` Source Profile、legacy config 秘密拒绝/脱敏、采集状态与 Attempt、CollectionRun 租约/心跳/过期恢复/旧 Worker 写入防护，以及 Network/Site/Resource 策略内核。
-- ACQ-1 WP-4..WP-8（收口后）：Router 生产路径含受控静态重试（逐跳计费/硬预算/执行限速）、完整抓取执行（frontier 消费/robots/逐跳复核/有界遍历/取消恢复/并发去重）、完整写路径（合格变化产生新 RawItem、Change 读取 API、迁移 0008 与回填）、Opportunity 生命周期与重评（版本化评分、移除/过期、Action Payload 只读且 `requires_human_approval=true`）、整链离线 E2E 与失败/恢复/并发/预算路径（500 tests / 92.29% coverage；Docker 全栈可从空环境按文档启动）。收口执行记录与可复现验收流程见 [收口计划](docs/71-ACQ1-CLOSURE-PLAN.md) 与 `backend/scripts/closure_acceptance.py`。
-
-### 当前开发状态与验收证据
-
-本次独立复核绑定本地代码提交 `01155294f151cb1c453ddbaf8af6ed34ef3228c1`（交付方原候选 `main@48c2e2260f303ef0b18470a4d31fb6cb8f73070d`）。504 tests、89.49% coverage，Ruff、Mypy、架构门、迁移、OpenAPI、秘密扫描及隔离运行检查均通过；详见 [验收记录](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)。
-
-**收口状态（2026-10-07）**：独立审核清单已按 [收口计划](docs/71-ACQ1-CLOSURE-PLAN.md) 执行完毕，且精确代码提交上的独立验收 P0/P1=0；**READY_FOR_FRONTEND 已判定**。这只是后端交接结论，不是 Frontend 开工或产品发布授权。
-
-ACQ-1 Phase 0-5 本地候选能力与禁用能力清单见 [能力清单](docs/68-ACQ1-CAPABILITY-MANIFEST.md)；完整门禁矩阵、限制声明与接收指引见 [交付包说明书](docs/70-ACQ1-DELIVERY-PACKAGE.md)，I1 历史快照见 [最终阶段报告](docs/69-ACQ1-FINAL-STAGE-REPORT.md)，收口执行与独立验收条件见 [收口计划](docs/71-ACQ1-CLOSURE-PLAN.md) 及 `docs/72`–`docs/77`。
-
-**Browser 仍为 disabled**：WP-3 未准入，R3 真实执行 BLOCKED（需另签执行 lease）；R3 离线增量位于分支 `feat/acq1-r3-fail-closed-offline`（未合并）。`semantic-change-v1`、机会平台授权、多币种 FX 与外部执行适配器仍未实现；Frontend G1–G3 已本地验收；G4 已本地验收，尚待合并；Integration、Release 待完成。PLUGIN-1 为 POST-v0.1 / deferred，不阻塞 Frontend。下游工作须按治理另行书面准入。历史阻塞记录保留于 [WP-3 Readiness Blocker](docs/37-ACQ1-WP3-READINESS-BLOCKER.md)。
-
-### 技术栈
-
-| 层 | 技术 |
+| 层级 | 技术与精确版本（源自锁文件与清单） |
 | --- | --- |
-| Backend | Python 3.13、FastAPI、Pydantic、Celery |
-| 数据与迁移 | PostgreSQL、pgvector、SQLAlchemy 2.x Async、Alembic |
-| 任务与缓存 | Redis、Celery Worker/Beat |
-| 采集 | RSS/Atom、受控 HTTP(S) fetcher、安全 HTML 解析 |
-| Intelligence | Provider 抽象、离线 Fake Provider、OpenAI-compatible Adapter |
-| API | 已实现 REST `/api/v1` 与 WebSocket `/api/v1/ws`；在线事件为 best-effort，断线后通过 REST 恢复事实 |
-| Desktop 目标 | Tauri 2、React、TypeScript；Frontend G1–G3 已本地验收；G4 安装候选已本地验收 |
-| 验证 | Pytest、Ruff、Mypy、Alembic、Docker Compose |
+| 后端运行时与 API | Python `3.13`（`>=3.13,<3.14`）、FastAPI `>=0.116`、Uvicorn `>=0.35`、Pydantic `>=2.11`、Argon2 `>=25`、PyJWT `>=2.10` |
+| 数据与向量记忆 | PostgreSQL `16` + `pgvector 0.8.6`（`pgvector/pgvector:0.8.6-pg16-bookworm`）、SQLAlchemy `2.x` Async、Alembic `>=1.16` |
+| 异步队列与缓存 | Redis `7.4.11`（`redis:7.4.11-alpine3.21` / Upstash `rediss://`）、Celery `>=5.5`（Worker + Beat） |
+| 采集与文档解析 | `httpx >=0.28`、`defusedxml >=0.7`、`scrapling 0.4.15`（静态解析）、零依赖有界 PDF 提取器（stdlib） |
+| 前端与桌面端 | React `19.3.0`、TypeScript `5.9.3`、Vite `7.3.7`、Tauri `2.12.3`（Rust 2021、`reqwest 0.12.24`、`tokio 1.53.2`） |
+| 质量与架构门禁 | Ruff `>=0.12`、Mypy `>=1.16`（`strict = true`）、Pytest `>=8.4`、Vitest `4.1.11`、Playwright `1.64.0`、AST `architecture_gate` |
+| 部署与托管 | Render Blueprint（`render.yaml`）、Cloudflare Pages（`_redirects`）、Vercel（`vercel.json`）、Docker Compose（`infra/compose.saas.yaml`） |
 
-### 项目结构
+---
 
-```text
-FlowTracer/
-├── backend/       FastAPI 服务、Celery 任务、迁移与后端测试
-├── frontend/      Tauri + React 桌面客户端（G1–G3 本地验收完成；G4 安装候选已本地验收）
-├── docs/          架构、契约、阶段基线、准入与交付控制
-├── infra/         PostgreSQL、Redis、API 与 Worker 的 Compose 配置
-├── tests/         跨组件与集成测试目录
-├── .codex/        项目级 Codex 配置
-└── README.md      项目入口与已合并进度摘要
-```
+## 快速开始
 
-### 快速开始
+### 路径 A：直接体验或自行部署
 
-后端启动步骤如下；G1–G3 桌面客户端的开发启动与验证见 [前端说明](frontend/README.md)。Windows 安装候选已本地验收（见 [记录](frontend/RELEASE-CANDIDATE.md)），尚待合并；Integration 与 Release 未完成。
+[打开公测](https://flowtracer-beta.vercel.app) 即可注册使用。自行部署可选与公测相同的 Vercel 同源架构，或运行独立容器及后台任务。[部署指南](docs/CLOUD-FREE-DEPLOY.md)
 
-要求：Git、Docker Desktop（Linux containers）和 Docker Compose。
+### 路径 B：本地开发（Docker Compose / Windows 一键脚本）
+
+**方式 1：SaaS Web MVP 本地栈（含 API + Worker + Beat + Postgres + Redis）**
+
+以下本地启动步骤直接基于仓库默认分支 `main`。
+> **安全要求：** `infra/compose.saas.yaml` 默认仅绑定本机回环地址（`127.0.0.1`）且拒绝缺失独立密钥的启动——必须提供唯一的 `JWT_SECRET`（≥ 32 字节，不得使用仓库公开示例值）与 `POSTGRES_PASSWORD`。
 
 ```bash
 git clone https://github.com/lucaschang2021/FlowTracer.git
 cd FlowTracer
-docker compose -f infra/compose.yaml build api
-docker compose -f infra/compose.yaml up -d --wait postgres redis
-docker compose -f infra/compose.yaml run --rm api alembic upgrade head
-docker compose -f infra/compose.yaml up -d api worker
+
+# 生成本次部署专属密钥（切勿复用示例值）
+export JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36))')"
+export POSTGRES_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+
+# 启动后端 5 服务栈（默认仅监听 127.0.0.1，默认使用 fake AI/Embedding，可按 backend/.env.example 接入 Ollama 或云端模型）
+docker compose -f infra/compose.saas.yaml up -d --build postgres redis
+docker compose -f infra/compose.saas.yaml run --rm api alembic upgrade head
+docker compose -f infra/compose.saas.yaml up -d --build api worker beat
+
+# 检查就绪状态
+curl http://127.0.0.1:8000/api/v1/health/ready
 ```
 
-API 启动后可检查存活状态：
+Windows 宿主机也可使用一键辅助脚本 [`scripts/dev-web-mvp.ps1`](scripts/dev-web-mvp.ps1)（自动加载 `backend/.env`、为本地缺失密钥生成独立随机 `JWT_SECRET` / `POSTGRES_PASSWORD`、执行迁移并探活 `/api/v1/health/ready`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/dev-web-mvp.ps1
+```
+
+**方式 2：启动前端 Web 开发服务器（端口 `1420`，内置 `/api` 代理至 `http://127.0.0.1:8000`）**
 
 ```bash
-curl http://127.0.0.1:8000/api/v1/health/live
+cd frontend
+npm ci
+npm run dev
 ```
 
-停止本地服务：
+浏览器打开 `http://127.0.0.1:1420` 即可在 Web 模式下注册、1 键导入官方政策/招标/基金模板并测试推送。若需经典 Alpha 后端 4 服务栈，可使用 [`infra/compose.yaml`](infra/compose.yaml)；宿主机 `uv` 开发与测试命令见 [`backend/DEVELOPMENT.md`](backend/DEVELOPMENT.md)，桌面客户端说明见 [`frontend/README.md`](frontend/README.md)。
 
-```bash
-docker compose -f infra/compose.yaml down
-```
+---
 
-使用 `uv` 在宿主机开发、执行迁移或运行质量检查时，请遵循 [Backend 开发指南](backend/DEVELOPMENT.md)。示例配置只用于本地开发，切勿复用默认凭据。
-
-### 关键文档
-
-- [当前阶段闸门](docs/CURRENT-GATE.md)
-- [Alpha v0.1 交付看板](docs/02-DELIVERY-BOARD.md)
-- [项目总控基线](docs/00-PROJECT-CONTROL.md)
-- [架构决策记录](docs/01-ARCHITECTURE-DECISIONS.md)
-- [后端契约基线](docs/03-BACKEND-CONTRACT-BASELINE.md)
-- [Backend 正式任务包](docs/10-BACKEND-WORK-PACKAGE.md)
-- [Backend 开发指南](backend/DEVELOPMENT.md)
-- [Backend 前端交接包](backend/FRONTEND-HANDOFF.md)
-- [ACQ-1 总体基线](docs/22-ACQ1-MASTER-BASELINE.md)
-- [ACQ-1 采集契约](docs/23-ACQ1-ACQUISITION-CONTRACT.md)
-- [ACQ-1 验收基线](docs/25-ACQ1-ACCEPTANCE.md)
-- [ACQ-1 工作包与边界](docs/29-ACQ1-WORK-PACKAGES.md)
-- [WP-1 Profile / Policy Addendum](docs/32-ACQ1-WP1-CONTRACT-ADDENDUM.md)
-- [WP-1 验收记录](docs/33-ACQ1-WP1-ACCEPTANCE.md)
-- [WP-2 静态解析阶段准入](docs/34-ACQ1-WP2-ADMISSION.md)
-- [WP-2 提取质量契约 Addendum](docs/35-ACQ1-WP2-CONTRACT-ADDENDUM.md)
-- [WP-2 Stage Gate 验收](docs/36-ACQ1-WP2-ACCEPTANCE.md)
-- [WP-3 准入阻塞与证据要求](docs/37-ACQ1-WP3-READINESS-BLOCKER.md)
-- [ACQ-1 能力清单](docs/68-ACQ1-CAPABILITY-MANIFEST.md)
-- [ACQ-1 最终阶段报告](docs/69-ACQ1-FINAL-STAGE-REPORT.md)
-- [ACQ-1 交付包说明书](docs/70-ACQ1-DELIVERY-PACKAGE.md)
-- [ACQ-1 收口计划（独立审核清单）](docs/71-ACQ1-CLOSURE-PLAN.md)
-
-### 路线图与门禁
-
-FlowTracer 当前交付顺序（含未准入的待办阶段）：
+## 项目结构
 
 ```text
-架构冻结 → BE-1..BE-8 → ACQ-1 WP-1..WP-8
-  → Frontend → Integration → Alpha Release
-
-POST-v0.1（deferred）：PLUGIN-1
+FlowTracer/
+├── backend/                     FastAPI API、Celery 任务、领域策略、Alembic 迁移、架构门与测试
+│   ├── app/                     api/ core/ db/ domains/ models/ providers/ schemas/ services/ tasks/
+│   ├── alembic/                 0001..0012 数据库迁移链（0010–0012 覆盖 Webhook 配置、投递台账与个人微信通道）
+│   ├── architecture_gate/       基于 AST 的 7 层架构依赖与导入期 I/O 检查器
+│   ├── openapi/                 冻结 OpenAPI 契约快照（flowtracer-alpha-v0.1.json）
+│   ├── vercel_entry.py          Vercel Fluid Compute 同源入口、有界内联采集与定时调度路由
+│   └── scripts/                 run_cloud_container.py（单容器云监督器）、export_openapi.py 等
+├── frontend/                    React 19 + Vite Web/Tauri 双模客户端
+│   ├── public/_redirects        Cloudflare Pages SPA 回退配置
+│   ├── vercel.json              Vercel SPA 重写配置
+│   ├── src/                     api/（web.ts + desktop.ts）、app/、features/（presets/opportunities/notifications/sources）
+│   ├── src-tauri/               Tauri 2 Rust 原生内存桥与 Windows NSIS 配置
+│   └── tests/                   Playwright 端到端 UI 测试集
+├── infra/                       compose.saas.yaml（SaaS 本地栈）与 compose.yaml（Alpha 基础栈）
+├── scripts/                     dev-web-mvp.ps1（Windows 本地一键开发启动脚本）
+├── .github/workflows/           backend.yml（CI）与 cloud-keepalive.yml（按需免费保活）
+├── docs/                        架构决策、阶段闸门、验收报告与 $0 云部署手册
+├── ARCHITECTURE.toml            冻结的 7 层架构治理规则与不回归基线
+├── vercel.json                  Vercel Services 同源前后端与 Schedules 静态定时任务配置
+└── render.yaml                  Render 免费单容器 Blueprint 部署清单
 ```
 
-BE-1..BE-8、WP-1、WP-2 与 WP-4..WP-8 已完成后端实现与独立验收（见 [验收记录](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)），**READY_FOR_FRONTEND**。WP-3 Browser 保持 disabled 且未准入；Frontend G1–G3 已本地验收；G4 已本地验收，尚待合并；Integration 与 Release 待完成。PLUGIN-1 为 POST-v0.1 / deferred，不构成 Frontend 前置条件。验收模式、证据边界与移交方式见 [交付包说明书](docs/70-ACQ1-DELIVERY-PACKAGE.md)。
+---
 
-PLUGIN-1 已明确移至 POST-v0.1 / deferred：不在 Alpha v0.1 关键路径，不阻塞 Frontend，尚未准入或实现。本文不为其补写架构、接口或仓库文档链接。
+## 验证记录与已知边界
 
-### 安全与范围边界
+> **测试类型透明声明：** 下述全部自动化测试均在**离线隔离环境**下使用 Fake Provider、本地数据库或注入 Mock Transport 执行，确保确定性与零公网污染；**不等同于**公网长期高负载压测或外部商业 LLM 线上基准测试。
 
-- 密钥只来自环境变量或密钥管理，不得提交真实 `.env`、Token、API Key、用户数据或抓取正文样本。
-- 采集链路限制协议、端口、重定向、DNS/IP、响应类型、大小和超时；测试不得访问公网。
-- API、任务和查询必须实施用户所有权隔离；不得泄漏正文、查询、向量、凭据或跨用户数据。
-- Alpha 使用 PostgreSQL + pgvector 作为唯一 Memory 事实源；不引入 Qdrant、Milvus、Neo4j、知识图谱、多模型 Router 或 Agent。
-- FlowTracer v0.1 仍是开发中的 Alpha；目前没有可下载的正式桌面版本或 GitHub Release。
+### 已核实验证数据
+
+| 基线 / 增量 | 精确代码提交 | 独立验证结果 |
+| --- | --- | --- |
+| `main` 后端独立验收 | `0115529` | Pytest **504 passed** / **89.49% coverage**，Ruff、Mypy、架构门、空库迁移循环、OpenAPI 快照与 4 服务容器启动全通过（[记录](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)） |
+| `main` 前端 G1–G4 本地验收 | `7789fac` / `679b032` | Playwright 完整 UI **71/71 passed** + Windows `currentUser` NSIS 真实安装/启动/重开冒烟（[记录](frontend/RELEASE-CANDIDATE.md)） |
+| `feat/saas-web-mvp` Wave 1–3 独立复核 | `09809ec`、`ae8234f`、`8501c72` | 后端：`ruff`（172 文件）、`mypy --strict`（121 源文件）、`export_openapi.py --check`、`architecture_gate check`（`introduced=0, p0_total=0, resolved=29`）、`test_architecture_gate.py` **13/13**、`test_contract_freeze.py` **2/2**、Wave 2 合并离线 `pytest` **354/354**（+ 18 项离线 Opportunity 测试）、Wave 3 云运行时 `pytest` **36/36**。<br>前端：`tsc --noEmit`、`vitest` **37/37**、`vite build`（63 模块，产出 `dist/_redirects`）。 |
+| Web 公测打磨、预设修复与个人微信/定时调度 | `22ca45c`、`e5ea15a`、`deda16f` | 后端：`ruff`/`mypy`/`architecture_gate`（`p0_total=0, introduced=0`）/`test_contract_freeze` 全过，`pytest` **250/250 passed**；桌面 Rust 契约 `cargo test` **23/23**；前端 `tsc --noEmit`、`vitest` **43/43**、`vite build` 通过；公网 [flowtracer-beta.vercel.app](https://flowtracer-beta.vercel.app) 验证就绪检查、机会页首屏、星图平移/阻尼缩放、窄屏 0 横向滚动与 NSF 即将截止 RSS 4/4 即时评分。 |
+
+**PostgreSQL 回归**　`c41645a` 使用 PostgreSQL 16 完成 7 项专项和 96 项既有回归，Webhook 使用模拟发送端。[详细验收记录](docs/CURRENT-GATE.md)
+
+### 明确的能力边界与非目标
+
+- **无头浏览器禁用（fail-closed）**：ACQ-1 WP-3 Dynamic/Advanced Browser 保持 `disabled`，暂不抓取必须依赖反爬绕过或登录态渲染的站点。
+- **只读决策辅助，绝不自动外部执行**：Opportunity Action Payload 强制 `requires_human_approval=true`，不存在自动投标、自动申报、自动外联或自动付款能力。
+- **数据库演进**：Alembic `0010`–`0012`（`user_webhook_configs`、`webhook_alert_deliveries` 及个人微信通道扩展）均为向后兼容扩展，不破坏已有数据契约。
+- **尚未覆盖**：公网真实大模型评分基准对照、`CRON_SECRET` 实配后的定时任务公网执行记录、真实个人微信/群机器人送达验收、SAM.gov 收尾异常排查、多币种实时汇率换算及 `PLUGIN-1` 插件生态仍在后续阶段推进中。
+
+---
+
+## 核心文档导航
+
+| 文档 | 说明 |
+| --- | --- |
+| [云部署指南](docs/CLOUD-FREE-DEPLOY.md) | Vercel 同源公测与分离部署、依赖配置和健康检查 |
+| [架构决策记录（ADR）](docs/01-ARCHITECTURE-DECISIONS.md) | 领域模型、存储选型、安全约束与系统演化决策 |
+| [架构治理规范](docs/ARCHITECTURE-GOVERNANCE.md) | 7 层依赖模型与 `ARCHITECTURE.toml` 门禁规则说明 |
+| [当前阶段闸门](docs/CURRENT-GATE.md) | 仓库治理状态与历史验收里程碑 |
+| [交付看板](docs/02-DELIVERY-BOARD.md) | Alpha v0.1 阶段交付进度追踪 |
+| [后端开发指南](backend/DEVELOPMENT.md) | 宿主机 `uv` 环境、Alembic 迁移与质量检查命令 |
+| [后端契约基线](docs/03-BACKEND-CONTRACT-BASELINE.md) | REST / WebSocket 接口规范与冻结契约 |
+| [采集与安全契约](docs/23-ACQ1-ACQUISITION-CONTRACT.md) | SSRF、robots、限速与资源预算安全边界 |
+| [Opportunity Radar 契约](docs/24-ACQ1-OPPORTUNITY-RADAR.md) | 机会发现、评分与只读行动载荷规范 |
+| [后端独立验收记录](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md) | `0115529` 基线 504 测试 / 89.49% 覆盖率复核证据 |
+| [前端与桌面客户端说明](frontend/README.md) | Web / Tauri 2 开发与测试指南 |
+| [前端发布候选验收记录](frontend/RELEASE-CANDIDATE.md) | G1–G4 71/71 UI 与 Windows NSIS 本地验收记录 |
 
 ---
 
 ## English
 
-**A personal desktop AI intelligence system for continuous acquisition, traceable analysis, and long-term Memory—designed to surface and preserve high-value information.**
+**A bilingual (CN/EN) AI Intelligence & Opportunity Discovery System for high-trust workflows—tracking government policies, public tenders/procurement, research grants, and industry signals across both Web SaaS and Tauri 2 Desktop, built on raw evidence preservation, versioned change tracking, deterministic risk/eligibility filtering, and long-term `pgvector` Memory.**
 
-> **Alpha status:** FlowTracer v0.1's Static/Native backend path has passed independent acceptance and is **READY_FOR_FRONTEND** (backend handoff ready); the product is not released. The exact code commit `01155294f151cb1c453ddbaf8af6ed34ef3228c1` passed 504 tests with 89.49% coverage, plus migration and runtime checks; see the [independent acceptance record](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md). WP-3 Browser remains disabled/deferred (R3 BLOCKED), and PLUGIN-1 remains POST-v0.1/deferred. Frontend G1–G3 passed local product acceptance at `7789fac` (69/69 UI tests); G4 passed local acceptance at `679b032` (71/71 UI, NSIS install/start/reopen) but is not yet merged; Integration and Release remain incomplete. See the [G3 record](docs/FE-001-G3-ADMISSION.md). See the [delivery package](docs/70-ACQ1-DELIVERY-PACKAGE.md).
+[Open the web beta](https://flowtracer-beta.vercel.app) · [Deployment guide](docs/CLOUD-FREE-DEPLOY.md) · [Architecture decisions](docs/01-ARCHITECTURE-DECISIONS.md) · [Acceptance record](docs/CURRENT-GATE.md) · [中文](#flowtracer)
 
-### Product Positioning
+**Try the public beta.** Register, import the US federal grants and procurement preset, then manually collect the Federal Register RSS or NSF Upcoming Funding Deadlines RSS feed. Open a signal to inspect its source or browse scored opportunities with direct source links.
 
-FlowTracer lets users define intelligence goals through its core domain object, **Radar**, and attach RSS or single-page URL sources. Its backend continuously acquires content, preserves raw evidence, cleans and deduplicates it, performs AI classification, summarization, scoring, and cost auditing, and progressively retains valuable intelligence in searchable personal Memory.
+**Public beta status, 2026-11-27/28.** The Vercel deployment at `deda16f` serves the web client and API on one origin with Neon PostgreSQL (`20261127_0012`) and Upstash Redis. Live checks verified registration/session refresh, Star Map drag-pan and damped zoom, zero narrow-viewport overflow, Federal Register collection (200 fetched, 154 stored, 46 skipped), and the replacement NSF Upcoming Funding Deadlines RSS (4/4 stored, analyzed, and scored after retiring the broken Grants.gov XML feed). Personal WeChat channels (ServerChan and PushPlus) and Vercel static schedules (`scheduled-collect`, `daily-digest`) are deployed and active; production `CRON_SECRET` execution, real LLM scoring benchmarks, live WeChat/bot delivery, and SAM.gov crawl closeout remain pending verification.
 
-Radar is FlowTracer's core domain object, not the project name. The official product name is always **FlowTracer**.
+### Core Engineering Highlights
 
-### Alpha v0.1 Progress
-
-| Phase | Status | Merged or current scope |
-| --- | --- | --- |
-| BE-1 | Completed | FastAPI/Celery foundation, health checks, migrations, and local infrastructure |
-| BE-2 | Completed | Data models, authentication, and user APIs |
-| BE-3 | Completed | Radar/Source management, bindings, and URL normalization |
-| BE-4 | Completed | Controlled RSS/URL acquisition, scheduling, runs, and RawItem persistence |
-| BE-5 | Completed | Cleaning, Document deduplication, AI analysis, scoring, cost auditing, and Intelligence APIs |
-| BE-6 | Completed | Deterministic chunking, embeddings, pgvector HNSW retrieval, Bookmark, and Memory Search |
-| BE-7 | Completed | Notification, WebSocket online events, CollectionRun retry, and recovery dispatchers, including Analysis retry regression coverage |
-| BE-8 | Completed | Offline Alpha closure, stabilization, OpenAPI snapshot freeze, operations documentation, and Frontend handoff materials |
-| ACQ-1 Preflight / Contract Freeze | Completed | Engineering inventory, acquisition and safety contracts, and work-package plan merged; frozen contracts do not imply later capabilities are implemented |
-| ACQ-1 WP-1 Admission / Addendum | Completed | PRs #31 / #32 merged; exact Source Profile and Policy contracts frozen |
-| ACQ-1 WP-1 | Completed | PR #33 accepted and merged: Source Profile, acquisition state/Attempt, lease/heartbeat/stale recovery, and safety-policy core |
-| ACQ-1 WP-2 | Completed | PR #39 accepted and merged: unified static adapters, a network-free Scrapling parser, quality v1, common family extractors, and parsing evidence |
-| ACQ-1 WP-3 (Browser) | Not admitted (fail-closed) | Dynamic/Advanced Browser stays disabled (`BROWSER_DYNAMIC_ENABLED=False`); R3 real execution BLOCKED; R3 offline increment lives on branch `feat/acq1-r3-fail-closed-offline` (unmerged) |
-| ACQ-1 WP-4..WP-8 | Complete; independently accepted for backend handoff | Static/Native Router, controlled discovery, change intelligence, Opportunity, and end-to-end verification; independent result: 504 tests / 89.49% coverage ([record](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)); **READY_FOR_FRONTEND** |
-| PLUGIN-1 | POST-v0.1 / deferred | Outside the Alpha v0.1 critical path and not a Frontend prerequisite; not implemented, with no formal admission or architecture baseline |
-| Frontend G1–G3 | Accepted | Native product paths, Galaxy/layout, Memory/Opportunity/notifications; code `7789fac`, 69/69 UI tests |
-| Frontend G4 | Locally accepted, not yet merged | Code `679b032`, 71 UI, NSIS install/start/exit/reopen; see [G4 record](docs/FE-001-G4-ADMISSION.md) |
-| Integration / Release | Incomplete | Integration, Alpha release and subsequent in-app tutorial |
-
-Implemented capabilities are determined by merged code and exact acceptance evidence; phase gates are recorded in the [current gate](docs/CURRENT-GATE.md) and [delivery board](docs/02-DELIVERY-BOARD.md). Open pull requests, admission approvals, and planned capabilities are not treated as implemented. PLUGIN-1 is POST-v0.1 / deferred and is not part of the Alpha v0.1 admission order.
-
-### Core Data Loop
-
-```text
-User registration/sign-in                    ✅ BE-2 completed
-  → Create Radar and configure RSS/URL Source ✅ BE-3 completed
-  → Controlled acquisition and raw evidence   ✅ BE-4 completed
-  → Cleaning, deduplication, AI summary/score  ✅ BE-5 completed
-  → Chunking, embeddings, and Memory Search    ✅ BE-6 completed
-  → Notification, WebSocket, and run retry      ✅ BE-7 completed
-  → Tauri desktop feed and knowledge base      ✅ G1–G4 locally accepted; Integration/Release pending
-```
-
-### Implemented Today
-
-- Versioned FastAPI REST APIs, unified errors, request tracing, health checks, and Celery task infrastructure.
-- PostgreSQL + pgvector persistence, SQLAlchemy 2.x Async, Alembic migrations, and Redis task infrastructure.
-- User registration, sign-in, token lifecycle, and profile APIs.
-- Radar/Source CRUD, ownership isolation, soft deletion, activation controls, bindings, and deterministic URL normalization.
-- Controlled RSS and single-page URL acquisition, scheduling, idempotency, deduplication, run state, and RawItem queries.
-- Deterministic cleaning, global Document deduplication, versioned AI analysis, four-dimensional scoring, cost auditing, recovery tasks, and Intelligence query APIs.
-- Deterministic chunking, embeddings, pgvector HNSW retrieval, Bookmark, and Memory Search.
-
-- Notification threshold/priority evaluation, pagination and read-state APIs, user-isolated WebSocket online events, CollectionRun retry, Analysis retry, and missed-task recovery.
-- BE-8 offline closure acceptance, OpenAPI snapshot freeze, operations documentation, and Frontend handoff materials; completing handoff materials does not admit Frontend.
-- ACQ-1 WP-1 strict `acq-source-v1` Source Profiles, legacy config secret rejection/redaction, acquisition state and Attempts, CollectionRun leases/heartbeats/stale recovery/old-worker fencing, and the Network/Site/Resource policy core.
-- ACQ-1 WP-4..WP-8 (post-closure): a production Router with a controlled static-retry stage (per-hop billing, hard budgets, executed rate limits), full fetch execution (frontier consumption, robots policy, per-hop re-checks, bounded traversal, cancel/resume, concurrency dedupe), the complete write path (qualifying changes produce new RawItems, Change read APIs, migration 0008 with backfill), opportunity lifecycle and re-evaluation (versioned scores, removed/expired transitions, read-only action payloads with `requires_human_approval=true`), and offline full-chain acceptance including failure/recovery/concurrency/budget paths (500 tests / 92.29% coverage; the four-service Docker stack starts from an empty environment per the documented quick start). Execution records and the reproducible acceptance runner live in the [closure plan](docs/71-ACQ1-CLOSURE-PLAN.md) and `backend/scripts/closure_acceptance.py`.
-
-### Current Development and Acceptance Evidence
-
-The original provider-side baseline is local `main@48c2e2260f303ef0b18470a4d31fb6cb8f73070d`. The independent review on exact code commit `01155294f151cb1c453ddbaf8af6ed34ef3228c1` passed 504 tests at 89.49% coverage, static and architecture gates, OpenAPI snapshot check, secret scan, empty-database migration loop, and four-service runtime checks; see the [acceptance record](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md). The provider-side 500-test / 92.29% result remains historical evidence, not the independent verdict.
-
-**Closure status (2026-10-07):** Phase 0-5 is complete and the exact-code independent review found P0/P1=0; **READY_FOR_FRONTEND is established**. This is backend handoff readiness, not permission to begin Frontend or release the product.
-
-The Phase 0-5 local-candidate capabilities and disabled-capability list are in the [capability manifest](docs/68-ACQ1-CAPABILITY-MANIFEST.md); the full gate matrix, limitations, and receiver guide are in the [delivery package](docs/70-ACQ1-DELIVERY-PACKAGE.md). The [final stage report](docs/69-ACQ1-FINAL-STAGE-REPORT.md) is the historical I1 snapshot; closure execution and independent-acceptance criteria are in the [closure plan](docs/71-ACQ1-CLOSURE-PLAN.md) and `docs/72`–`docs/77`.
-
-**Browser remains disabled:** WP-3 is not admitted and R3 real execution is BLOCKED pending a separate execution lease; the R3 offline increment sits on the branch `feat/acq1-r3-fail-closed-offline` (unmerged). `semantic-change-v1`, opportunity platform authorization, multi-currency FX, and external execution adapters remain unimplemented. Frontend G1–G3 passed local acceptance; G4 is locally accepted and pending merge; Integration and Release remain incomplete. PLUGIN-1 is POST-v0.1 / deferred and does not block Frontend; downstream work requires separate written admission under the governance rules. Historical blocker records remain at the [WP-3 readiness blocker](docs/37-ACQ1-WP3-READINESS-BLOCKER.md).
+- **Traceable Evidence & Change Intelligence:** `RawItem` raw evidence preservation → global `Document` deduplication → `AcquisitionSnapshot` versioned change tracking (catching tender amendments, deadline extensions, and cancellations) → versioned `Opportunity` scoring with strictly read-only action checklists (`requires_human_approval=true`).
+- **Deterministic Rules + Auditable AI:** Exact `Decimal` weighted scoring; `policy-tender-grant-v1` deterministic hard disqualifiers (expired deadlines, CN/EN closed/cancelled notices, budget/currency floors, region, and eligibility keywords) alongside legacy `freelance-v1`; per-call token and cost auditing via `AIUsageRecord`.
+- **Defense-in-Depth Security:**
+  - Custom IP-pinned fetcher ([`backend/app/services/safe_fetcher.py`](backend/app/services/safe_fetcher.py)) defending against SSRF, DNS rebinding, non-public targets, unauthorized redirects, and decompression bombs.
+  - Zero-dependency bounded PDF text extractor ([`backend/app/services/pdf_parser.py`](backend/app/services/pdf_parser.py), stdlib-only, `<= 5 MiB`, `<= 200` pages, per-stream and cumulative `zlib` caps, fail-closed on encrypted/oversized files).
+  - SSRF-safe 8-channel free Webhook push (`serverchan`, `pushplus`, `wecom`, `feishu`, `dingtalk`, `slack`, `discord`, `generic`) with IPv4-first resolution and masked config (`GET /api/v1/webhooks/config` never echoes raw secret URLs).
+  - Tauri 2 production CSP `connect-src 'none'` with a memory-only native Rust auth bridge.
+- **Executable Architecture Governance:** [`ARCHITECTURE.toml`](ARCHITECTURE.toml) + AST-based `backend/architecture_gate` enforcing 7-layer dependency rules, zero import-time external I/O, and no-regression baselines.
+- **Dual-Mode Delivery & $0 Cloud Pack:** React 19 + Vite dual-mode client ([`frontend/src/api/web.ts`](frontend/src/api/web.ts) + [`frontend/src/api/desktop.ts`](frontend/src/api/desktop.ts)), 5 official bilingual Radar templates & 14 public CN/EN sources (`GET /api/v1/presets`, `POST /api/v1/presets/{preset_id}/apply`), scheduled daily webhook digests, Free Beta soft quotas, and single-container UID-10001 cloud runner ([`backend/scripts/run_cloud_container.py`](backend/scripts/run_cloud_container.py) + [`render.yaml`](render.yaml)) supporting Neon/Supabase verified TLS, Upstash `rediss://`, and Cloudflare Pages / Vercel SPA hosting.
 
 ### Technology Stack
 
-| Layer | Technology |
+| Layer | Verified Stack |
 | --- | --- |
-| Backend | Python 3.13, FastAPI, Pydantic, Celery |
-| Data and migrations | PostgreSQL, pgvector, SQLAlchemy 2.x Async, Alembic |
-| Tasks and cache | Redis, Celery Worker/Beat |
-| Acquisition | RSS/Atom, controlled HTTP(S) fetcher, secure HTML parsing |
-| Intelligence | Provider abstraction, offline Fake Provider, OpenAI-compatible adapter |
-| API | Implemented REST `/api/v1` and WebSocket `/api/v1/ws`; online events are best effort, with REST fact recovery after disconnection |
-| Desktop target | Tauri 2, React, TypeScript; Frontend G1–G3 locally accepted; G4 installer locally accepted |
-| Validation | Pytest, Ruff, Mypy, Alembic, Docker Compose |
-
-### Project Structure
-
-```text
-FlowTracer/
-├── backend/       FastAPI service, Celery tasks, migrations, and backend tests
-├── frontend/      Tauri + React desktop (G1–G3 locally accepted; G4 installer locally accepted)
-├── docs/          Architecture, contracts, phase baselines, admissions, and delivery control
-├── infra/         Compose configuration for PostgreSQL, Redis, API, and Worker
-├── tests/         Cross-component and integration test directory
-├── .codex/        Project-level Codex configuration
-└── README.md      Project entry point and merged-progress summary
-```
+| Backend & API | Python `3.13`, FastAPI `>=0.116`, Uvicorn `>=0.35`, Pydantic `>=2.11`, Argon2 `>=25`, PyJWT `>=2.10` |
+| Persistence & Memory | PostgreSQL `16` + `pgvector 0.8.6`, SQLAlchemy `2.x` Async, Alembic `>=1.16` |
+| Queue & Cache | Redis `7.4.11` (or Upstash TLS `rediss://`), Celery `>=5.5` Worker & Beat |
+| Acquisition & Parsing | `httpx >=0.28`, `defusedxml >=0.7`, `scrapling 0.4.15` (static), stdlib bounded PDF extractor |
+| Web & Desktop UI | React `19.3.0`, TypeScript `5.9.3`, Vite `7.3.7`, Tauri `2.12.3` (`reqwest 0.12.24`, `tokio 1.53.2`) |
+| Verification & Cloud | Ruff, Mypy (`strict`), Pytest, Vitest `4.1.11`, Playwright `1.64.0`, AST `architecture_gate`, Render / Cloudflare Pages / Vercel |
 
 ### Quick Start
 
-Backend startup is documented below; see the [desktop instructions](frontend/README.md) for the G1–G3 development client. The Windows installer candidate is locally accepted ([record](frontend/RELEASE-CANDIDATE.md)) but not yet merged; Integration and Release remain incomplete.
+1. **Hosted beta or self-hosting.** [Open FlowTracer](https://flowtracer-beta.vercel.app) or follow the [deployment guide](docs/CLOUD-FREE-DEPLOY.md) for the same-origin Vercel setup and the separate container option.
+2. **Path B — Local Development:**
+   - Clone the repository: `git clone https://github.com/lucaschang2021/FlowTracer.git && cd FlowTracer`.
+   - Backend stack (`infra/compose.saas.yaml` binds loopback `127.0.0.1` by default and refuses to start without unique secrets): export unique `JWT_SECRET` (32+ bytes, never the checked-in example value) and `POSTGRES_PASSWORD`, then run `docker compose -f infra/compose.saas.yaml up -d --build postgres redis`, `alembic upgrade head`, and `up -d --build api worker beat` (or on Windows run `powershell -ExecutionPolicy Bypass -File scripts/dev-web-mvp.ps1`, which generates unique local secrets automatically; the classic 4-service stack remains in `infra/compose.yaml`).
+   - Frontend dev server (port `1420` with `/api` proxy to `127.0.0.1:8000`): `cd frontend && npm ci && npm run dev`.
 
-Requirements: Git, Docker Desktop with Linux containers, and Docker Compose.
+### Verification Evidence & Known Boundaries
 
-```bash
-git clone https://github.com/lucaschang2021/FlowTracer.git
-cd FlowTracer
-docker compose -f infra/compose.yaml build api
-docker compose -f infra/compose.yaml up -d --wait postgres redis
-docker compose -f infra/compose.yaml run --rm api alembic upgrade head
-docker compose -f infra/compose.yaml up -d api worker
-```
+- **PostgreSQL regression at `c41645a`.** Seven targeted cases and 96 existing regression cases passed on PostgreSQL 16 with a simulated webhook sender. [Acceptance record](docs/CURRENT-GATE.md)
 
-After the API starts, check liveness:
-
-```bash
-curl http://127.0.0.1:8000/api/v1/health/live
-```
-
-Stop the local services with:
-
-```bash
-docker compose -f infra/compose.yaml down
-```
-
-For host development with `uv`, migrations, and quality checks, follow the [Backend development guide](backend/DEVELOPMENT.md). Example configuration is for local development only; never reuse default credentials.
-
-### Authoritative Documents
-
-- [Current phase gate](docs/CURRENT-GATE.md)
-- [Alpha v0.1 delivery board](docs/02-DELIVERY-BOARD.md)
-- [Project control baseline](docs/00-PROJECT-CONTROL.md)
-- [Architecture decision records](docs/01-ARCHITECTURE-DECISIONS.md)
-- [Backend contract baseline](docs/03-BACKEND-CONTRACT-BASELINE.md)
-- [Backend formal work package](docs/10-BACKEND-WORK-PACKAGE.md)
-- [Backend development guide](backend/DEVELOPMENT.md)
-- [Backend Frontend handoff package](backend/FRONTEND-HANDOFF.md)
-- [ACQ-1 master baseline](docs/22-ACQ1-MASTER-BASELINE.md)
-- [ACQ-1 acquisition contract](docs/23-ACQ1-ACQUISITION-CONTRACT.md)
-- [ACQ-1 acceptance baseline](docs/25-ACQ1-ACCEPTANCE.md)
-- [ACQ-1 work packages and boundaries](docs/29-ACQ1-WORK-PACKAGES.md)
-- [WP-1 Profile / Policy Addendum](docs/32-ACQ1-WP1-CONTRACT-ADDENDUM.md)
-- [WP-1 acceptance record](docs/33-ACQ1-WP1-ACCEPTANCE.md)
-- [WP-2 static parsing admission](docs/34-ACQ1-WP2-ADMISSION.md)
-- [WP-2 extraction-quality contract Addendum](docs/35-ACQ1-WP2-CONTRACT-ADDENDUM.md)
-- [WP-2 Stage Gate acceptance](docs/36-ACQ1-WP2-ACCEPTANCE.md)
-- [WP-3 admission blocker and evidence requirements](docs/37-ACQ1-WP3-READINESS-BLOCKER.md)
-- [ACQ-1 capability manifest](docs/68-ACQ1-CAPABILITY-MANIFEST.md)
-- [ACQ-1 final stage report](docs/69-ACQ1-FINAL-STAGE-REPORT.md)
-- [ACQ-1 delivery package](docs/70-ACQ1-DELIVERY-PACKAGE.md)
-- [ACQ-1 closure plan (independent review items)](docs/71-ACQ1-CLOSURE-PLAN.md)
-
-### Roadmap and Gates
-
-FlowTracer's current delivery order (including unadmitted backlog stages):
-
-```text
-Architecture freeze → BE-1..BE-8 → ACQ-1 WP-1..WP-8
-  → Frontend → Integration → Alpha Release
-
-POST-v0.1 (deferred): PLUGIN-1
-```
-
-BE-1..BE-8, WP-1, WP-2, and WP-4..WP-8 are complete and independently accepted for backend handoff: **READY_FOR_FRONTEND** ([record](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)). WP-3 Browser remains disabled and not admitted. Frontend G1–G3 passed local acceptance; G4 is locally accepted and pending merge; Integration and Release remain incomplete. PLUGIN-1 is POST-v0.1 / deferred and is not a Frontend prerequisite. Acceptance mode, evidence boundaries, and handover steps are in the [delivery package](docs/70-ACQ1-DELIVERY-PACKAGE.md).
-
-PLUGIN-1 is explicitly POST-v0.1 / deferred. It is outside the Alpha v0.1 critical path, does not block Frontend, and is neither admitted nor implemented. This README does not define its architecture, interfaces, or repository document links.
-
-### Security and Scope Boundaries
-
-- Secrets must come from environment variables or secret management. Never commit real `.env` files, tokens, API keys, user data, or acquired content samples.
-- Acquisition restricts protocols, ports, redirects, DNS/IP targets, response types, sizes, and timeouts; tests must not access the public internet.
-- APIs, tasks, and queries must enforce user ownership. Content, queries, vectors, credentials, and cross-user data must not leak.
-- Alpha uses PostgreSQL + pgvector as its only Memory source of truth; Qdrant, Milvus, Neo4j, knowledge graphs, multi-model routers, and agents are out of scope.
-- FlowTracer v0.1 remains an in-development Alpha. There is no downloadable production desktop build or GitHub Release yet.
+- **`main` Baseline Acceptance:** Backend commit `0115529` passed **504 tests / 89.49% coverage** ([acceptance record](docs/78-ACQ1-INDEPENDENT-ACCEPTANCE.md)); Frontend G1–G4 local acceptance passed **71/71 Playwright UI tests** plus Windows NSIS install/launch/reopen smoke ([release candidate](frontend/RELEASE-CANDIDATE.md)).
+- **`feat/saas-web-mvp` Wave 1–3 Independent Verification (`09809ec`, `ae8234f`, `8501c72`):** Backend `ruff` (172 files), `mypy --strict` (121 source files), `export_openapi.py --check`, `architecture_gate check` (`introduced=0, p0_total=0, resolved=29`), `test_architecture_gate.py` **13/13**, `test_contract_freeze.py` **2/2**, Wave 2 combined offline `pytest` **354/354** (+ 18 offline opportunity tests), and Wave 3 cloud runtime `pytest` **36/36**; Frontend `tsc --noEmit`, `vitest` **37/37**, and `vite build` (63 modules, including `dist/_redirects`).
+- **Explicit Boundaries:** WP-3 headless browser remains `disabled` (fail-closed); no automated external submission/bidding/payment exists (`requires_human_approval=true`); Alembic `0010`–`0012` expand webhook configuration, delivery tracking, and personal WeChat channels non-destructively; automated tests above run **offline** with Fake providers or mocked transports—live LLM benchmarking, scheduled production runs with `CRON_SECRET`, real WeChat/bot delivery, and multi-tenant billing remain pending.

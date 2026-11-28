@@ -23,18 +23,13 @@ CONNECT_TIMEOUT = 5.0
 READ_TIMEOUT = 15.0
 TOTAL_TIMEOUT = 30.0
 _METADATA_HOSTS = frozenset(
-    {
-        "metadata.google.internal",
-        "metadata.google",
-        "instance-data",
-        "instance-data.ec2.internal",
-        "metadata.azure.internal",
-    }
+    "metadata.google.internal metadata.google instance-data "
+    "instance-data.ec2.internal metadata.azure.internal".split()
 )
 _RSS_TYPES = frozenset(
     {"application/rss+xml", "application/atom+xml", "application/xml", "text/xml"}
 )
-_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml", "application/pdf"})
 
 
 class Resolver(Protocol):
@@ -50,14 +45,7 @@ class WireResponse:
 
 @dataclass(slots=True)
 class FetchSession:
-    """Mutable per-fetch accounting: real requests (hops + retries) and remaining budget.
-
-    ``max_requests``/``max_bytes`` bound the *whole* fetch chain (initial request,
-    every redirect hop, every retry), and ``deadline_monotonic`` is the run-level
-    absolute deadline. Checks happen *before* issuing the next request and while
-    reading the body, so a budget is enforced during execution instead of being
-    discovered after a full response was fetched.
-    """
+    """Mutable per-fetch budget accounting across initial request, hops, and retries."""
 
     max_requests: int | None = None
     max_bytes: int | None = None
@@ -114,22 +102,14 @@ async def system_resolver(hostname: str) -> list[str]:
 
 def _validated_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     try:
-        address = ipaddress.ip_address(value)
+        addr = ipaddress.ip_address(value)
     except ValueError:
         raise CollectionError("dns_resolution_failed", "DNS returned an invalid address") from None
-    forbidden = (
-        not address.is_global
-        or address.is_loopback
-        or address.is_private
-        or address.is_link_local
-        or address.is_multicast
-        or address.is_reserved
-        or address.is_unspecified
-        or getattr(address, "is_site_local", False)
-    )
-    if forbidden:
+    bad = not addr.is_global or addr.is_loopback or addr.is_private or addr.is_link_local
+    bad = bad or addr.is_multicast or addr.is_reserved or addr.is_unspecified
+    if bad or getattr(addr, "is_site_local", False):
         raise CollectionError("ssrf_blocked", "Target address is not globally routable")
-    return address
+    return addr
 
 
 async def validate_target(url: str, resolver: Resolver) -> tuple[str, int, bool, list[str]]:
@@ -154,8 +134,8 @@ async def validate_target(url: str, resolver: Resolver) -> tuple[str, int, bool,
         raise CollectionError(
             "dns_resolution_failed", "DNS resolution returned no addresses", retryable=True
         )
-    validated = [str(_validated_ip(address)) for address in addresses]
-    return hostname, resolved_port, scheme == "https", validated
+    ips = sorted((_validated_ip(a) for a in addresses), key=lambda ip: (ip.version, int(ip)))
+    return hostname, resolved_port, scheme == "https", [str(ip) for ip in ips]
 
 
 async def _read_with_timeout(
@@ -352,25 +332,20 @@ async def default_transport(
     session: FetchSession | None = None,
 ) -> WireResponse:
     context = ssl.create_default_context() if use_tls else None
-
-    def connect_timeout() -> float:
-        return CONNECT_TIMEOUT if session is None else session.wait_timeout(CONNECT_TIMEOUT)
-
-    def transport_read_timeout() -> float:
-        return READ_TIMEOUT if session is None else session.wait_timeout(READ_TIMEOUT)
-
+    conn_to = CONNECT_TIMEOUT if session is None else session.wait_timeout(CONNECT_TIMEOUT)
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(
-                connect_ip,
-                port,
-                ssl=context,
-                server_hostname=hostname if use_tls else None,
+                connect_ip, port, ssl=context, server_hostname=hostname if use_tls else None
             ),
-            timeout=connect_timeout(),
+            timeout=conn_to,
         )
     except TimeoutError:
         raise CollectionError("request_timeout", "Connection timed out", retryable=True) from None
+    except ssl.SSLCertVerificationError:
+        raise CollectionError(
+            "http_error", "TLS certificate verification failed", retryable=False
+        ) from None
     except OSError:
         raise CollectionError("http_error", "Connection failed", retryable=True) from None
     try:
@@ -384,15 +359,15 @@ async def default_transport(
         request = (
             f"GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {USER_AGENT}\r\n"
             "Accept: application/rss+xml, application/atom+xml, application/xml, text/xml, "
-            "text/html, application/xhtml+xml\r\nAccept-Encoding: gzip, deflate\r\n"
+            "text/html, application/xhtml+xml, application/pdf\r\n"
+            "Accept-Encoding: gzip, deflate\r\n"
             "Connection: close\r\n\r\n"
         )
         writer.write(request.encode("ascii"))
         await writer.drain()
+        read_to = READ_TIMEOUT if session is None else session.wait_timeout(READ_TIMEOUT)
         try:
-            header_bytes = await asyncio.wait_for(
-                reader.readuntil(b"\r\n\r\n"), timeout=transport_read_timeout()
-            )
+            header_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=read_to)
         except (asyncio.LimitOverrunError, asyncio.IncompleteReadError):
             raise CollectionError("http_error", "Malformed HTTP response") from None
         if len(header_bytes) > 64 * 1024:
@@ -473,6 +448,38 @@ class SafeFetcher:
             target_validator=combined,
         )
 
+    async def _call_transport(
+        self,
+        url: str,
+        addresses: list[str],
+        target: tuple[str, int, bool],
+        session: FetchSession,
+    ) -> WireResponse:
+        hostname, port, use_tls = target
+        for idx, ip in enumerate(addresses):
+            if idx > 0:
+                session.check()
+            session.requests_made += 1
+            try:
+                return await self._transport(
+                    url=url,
+                    connect_ip=ip,
+                    hostname=hostname,
+                    port=port,
+                    use_tls=use_tls,
+                    session=session,
+                )
+            except CollectionError as exc:
+                under = session.max_requests is None or session.requests_made < session.max_requests
+                transient = (
+                    exc.retryable
+                    and exc.status_code is None
+                    and exc.code in {"http_error", "request_timeout"}
+                )
+                if not (idx + 1 < len(addresses) and under and transient):
+                    raise
+        raise CollectionError("http_error", "Connection failed", retryable=True)
+
     async def fetch(
         self,
         url: str,
@@ -481,8 +488,7 @@ class SafeFetcher:
         session: FetchSession | None = None,
         content_types: frozenset[str] | None = None,
     ) -> FetchResponse:
-        """Fetch one URL; ``content_types`` overrides the default allowed set
-        (robots.txt), with the safety pipeline unchanged."""
+        """Fetch one URL; ``content_types`` overrides the default allowed set (robots.txt)."""
         if session is None:
             session = FetchSession()
         allowed_types = _allowed_content_types(source_type, content_types)
@@ -498,22 +504,14 @@ class SafeFetcher:
         try:
             async with asyncio.timeout(total_timeout):
                 for redirect_count in range(MAX_REDIRECTS + 1):
-                    # Budget is checked *before* every issued request: hops, retries
-                    # and the initial request each consume one request credit.
                     session.check()
                     if self._target_validator is not None:
                         self._target_validator(current_url)
                     hostname, port, use_tls, addresses = await validate_target(
                         current_url, self._resolver
                     )
-                    session.requests_made += 1
-                    response = await self._transport(
-                        url=current_url,
-                        connect_ip=addresses[0],
-                        hostname=hostname,
-                        port=port,
-                        use_tls=use_tls,
-                        session=session,
+                    response = await self._call_transport(
+                        current_url, addresses, (hostname, port, use_tls), session
                     )
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location")

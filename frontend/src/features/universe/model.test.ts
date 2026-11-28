@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEMO_RADARS, freshDemo } from './demo';
-import { fitView, keepInView, MAX_ZOOM, MIN_ZOOM, movePoint, normalizedWheel, toScreen, toWorld, zoomAt } from './model';
+import { dampView, fitView, focusView, inverseNodeScale, keepInView, MAX_ZOOM, MIN_ZOOM, movePoint, normalizedWheel, toScreen, toWorld, wheelZoomFactor, zoomAt } from './model';
 
 describe('camera geometry', () => {
   it('converts between screen and world coordinates', () => {
@@ -47,6 +47,44 @@ describe('camera geometry', () => {
     const point = { x: 900, y: 800 }, size = { width: 1366, height: 624 };
     const next = keepInView({ x: 0, y: 0, zoom: 1 }, point, size, 370);
     expect(toScreen(point, next)).toEqual({ x: 866, y: 464 });
+  });
+  it('computes smooth wheel and trackpad pinch zoom factors', () => {
+    expect(wheelZoomFactor(0)).toBe(1);
+    expect(wheelZoomFactor(-80)).toBeGreaterThan(1);
+    expect(wheelZoomFactor(80)).toBeLessThan(1);
+    expect(wheelZoomFactor(-20, true)).toBeGreaterThan(wheelZoomFactor(-20, false));
+  });
+  it('scales planets partially with zoom while staying 1:1 at default zoom', () => {
+    expect(inverseNodeScale(1)).toBeCloseTo(1);
+    const zoomedOutNet = MIN_ZOOM * inverseNodeScale(MIN_ZOOM);
+    const midOutNet = 0.5 * inverseNodeScale(0.5);
+    const zoomedInNet = MAX_ZOOM * inverseNodeScale(MAX_ZOOM);
+    expect(zoomedOutNet).toBeCloseTo(0.55);
+    expect(midOutNet).toBeGreaterThan(0.55);
+    expect(midOutNet).toBeLessThan(1);
+    expect(zoomedInNet).toBeCloseTo(1.55);
+  });
+  it('damps camera movement smoothly and settles within threshold', () => {
+    const start = { x: 0, y: 0, zoom: 1 };
+    const target = { x: 100, y: -50, zoom: 1.5 };
+    const step = dampView(start, target, 16.67);
+    expect(step.settled).toBe(false);
+    expect(step.view.x).toBeGreaterThan(0);
+    expect(step.view.x).toBeLessThan(100);
+    expect(step.view.zoom).toBeGreaterThan(1);
+    expect(step.view.zoom).toBeLessThan(1.5);
+    const done = dampView({ x: 99.9, y: -49.9, zoom: 1.4998 }, target, 16.67);
+    expect(done.settled).toBe(true);
+    expect(done.view).toEqual(target);
+  });
+  it('focuses a planet centered clear of the side detail panel', () => {
+    const point = { x: -180, y: 120 }, size = { width: 1366, height: 624 };
+    const focused = focusView(point, size, 370, 1.35);
+    expect(focused.zoom).toBe(1.35);
+    expect(toScreen(point, focused).x).toBeCloseTo((1366 - 370) / 2);
+    expect(toScreen(point, focused).y).toBeCloseTo(624 / 2);
+    expect(focusView(point, size, 0, 9).zoom).toBe(MAX_ZOOM);
+    expect(focusView(point, size, 0, 0.05).zoom).toBe(MIN_ZOOM);
   });
   it('isolates fixture copies and marks demo IDs as non-backend IDs', () => {
     const copy = freshDemo(); copy[0].x = 999;

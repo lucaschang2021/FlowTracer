@@ -4,6 +4,7 @@ import { Icon } from './Icon';
 import emblemUrl from '../assets/intro-emblem.webp';
 import { animateInk } from './ink';
 import { AuthPanel } from '../features/auth/AuthPanel';
+import { isDesktopBridge } from '../api/desktop';
 import type { BridgeError } from '../api/desktop';
 
 function IntroArtwork({ reduced }: { reduced: boolean }) {
@@ -35,6 +36,6 @@ export function Entry({ stage, onContinue, onBack, onDemo, onAuthenticate, bridg
   }}>
     <header className="entry-toolbar"><span className="eyebrow">FLOWTRACER <span className="entry-version">/ 0.1 ALPHA</span></span><LanguageSelect/></header>
     {stage === 'intro' ? <><IntroArtwork reduced={quiet || systemQuiet}/><button className="intro-start" onClick={onContinue}>{t('按任意键开始', 'PRESS ANY KEY TO START')}</button><button className="entry-skip" onClick={onContinue}>{t('跳过动画', 'Skip intro')} <Icon name="arrow"/></button></> : <><AuthPanel {...bridge} onAuthenticate={onAuthenticate} onDemo={onDemo}/><button className="login-back" onClick={onBack}>{t('返回启动画面', 'Back to startup')}</button></>}
-    <footer className="entry-footer"><span>{stage === 'intro' ? t('启动画布', 'STARTUP CANVAS') : bridge.available ? t('真实模式 · 本机 API', 'LIVE MODE · LOCAL API') : t('网页预览 · 桌面桥不可用', 'WEB PREVIEW · DESKTOP BRIDGE UNAVAILABLE')}</span><span>{t('启动 / 登录 / 星图', 'INTRO / SIGN-IN / UNIVERSE')}</span></footer>
+    <footer className="entry-footer"><span>{stage === 'intro' ? t('启动画布', 'STARTUP CANVAS') : bridge.available ? (isDesktopBridge() ? t('真实模式 · 服务已连接', 'LIVE MODE · SERVICE CONNECTED') : t('在线模式 · 服务已连接', 'LIVE MODE · SERVICE CONNECTED')) : t('服务暂不可用', 'SERVICE UNAVAILABLE')}</span><span>{t('启动 / 登录 / 星图', 'INTRO / SIGN-IN / UNIVERSE')}</span></footer>
   </main>;
 }

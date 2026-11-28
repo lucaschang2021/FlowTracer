@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -8,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.models.entities import (
     Radar,
@@ -19,6 +21,7 @@ from app.models.entities import (
     SourceType,
 )
 from app.schemas.resources import RadarCreate, RadarUpdate, SourceCreate, SourceUpdate
+from app.services.saas_quotas import enforce_radar_quota, enforce_source_quota
 from app.services.url_normalization import normalize_source_url
 
 
@@ -47,6 +50,35 @@ def _constraint_name(exc: IntegrityError) -> str | None:
     return None
 
 
+async def _run_with_conflict(
+    session: AsyncSession,
+    operation: Callable[[], Awaitable[None]],
+    *,
+    constraint: str,
+    code: str,
+    message: str,
+) -> None:
+    try:
+        await operation()
+    except IntegrityError as exc:
+        await session.rollback()
+        if _constraint_name(exc) == constraint:
+            raise AppError(status_code=409, code=code, message=message) from None
+        raise
+
+
+async def _flush_with_conflict(
+    session: AsyncSession,
+    *,
+    constraint: str,
+    code: str,
+    message: str,
+) -> None:
+    await _run_with_conflict(
+        session, session.flush, constraint=constraint, code=code, message=message
+    )
+
+
 async def _commit_with_conflict(
     session: AsyncSession,
     *,
@@ -54,13 +86,9 @@ async def _commit_with_conflict(
     code: str,
     message: str,
 ) -> None:
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        if _constraint_name(exc) == constraint:
-            raise AppError(status_code=409, code=code, message=message) from None
-        raise
+    await _run_with_conflict(
+        session, session.commit, constraint=constraint, code=code, message=message
+    )
 
 
 async def get_radar(
@@ -114,7 +142,16 @@ async def list_radars(
     return items, total
 
 
-async def create_radar(session: AsyncSession, *, user_id: UUID, payload: RadarCreate) -> Radar:
+async def create_radar(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    payload: RadarCreate,
+    settings: Settings | None = None,
+) -> Radar:
+    await enforce_radar_quota(
+        session, user_id=user_id, settings=settings or get_settings(), additional=1
+    )
     radar = Radar(user_id=user_id, **payload.model_dump())
     session.add(radar)
     await _commit_with_conflict(
@@ -236,15 +273,30 @@ def _ensure_supported_source_type(source_type: SourceType) -> None:
         )
 
 
-async def create_source(session: AsyncSession, *, user_id: UUID, payload: SourceCreate) -> Source:
+async def create_source(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    payload: SourceCreate,
+    settings: Settings | None = None,
+) -> Source:
     _ensure_supported_source_type(payload.source_type)
     original_url, normalized_url = normalize_source_url(payload.url)
+    await enforce_source_quota(
+        session, user_id=user_id, settings=settings or get_settings(), additional=1
+    )
     values = payload.model_dump(exclude={"url"})
     values["acquisition_profile"] = payload.acquisition_profile.storage_dict()
     source = Source(
         id=uuid4(), user_id=user_id, url=original_url, normalized_url=normalized_url, **values
     )
     session.add(source)
+    await _flush_with_conflict(
+        session,
+        constraint="uq_sources_active_user_url",
+        code="source_url_conflict",
+        message="An active source with this URL already exists",
+    )
     session.add(SourceAcquisitionState(source_id=source.id))
     await _commit_with_conflict(
         session,

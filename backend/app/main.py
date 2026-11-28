@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.composition import api_dependencies, build_embedding_dependency
@@ -12,6 +13,16 @@ from app.core.errors import install_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestContextMiddleware
 from app.services.readiness import ReadinessService
+
+CORS_ALLOW_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+CORS_ALLOW_HEADERS = (
+    "Authorization",
+    "Content-Type",
+    "Accept",
+    "X-Request-ID",
+    "Idempotency-Key",
+)
+CORS_EXPOSE_HEADERS = ("X-Request-ID", "Location")
 
 
 def create_app(
@@ -53,6 +64,15 @@ def create_app(
     application.state.event_publisher = None
     application.state.embedding_provider = embedding_provider
     application.add_middleware(RequestContextMiddleware)
+    if resolved_settings.cors_allow_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(resolved_settings.cors_allow_origins),
+            allow_credentials=False,
+            allow_methods=list(CORS_ALLOW_METHODS),
+            allow_headers=list(CORS_ALLOW_HEADERS),
+            expose_headers=list(CORS_EXPOSE_HEADERS),
+        )
     install_exception_handlers(application)
     application.include_router(api_router, prefix="/api/v1")
     return application

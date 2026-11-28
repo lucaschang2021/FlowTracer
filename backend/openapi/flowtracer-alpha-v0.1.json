@@ -595,6 +595,11 @@
       },
       "CollectionRunResponse": {
         "properties": {
+          "analyzed_count": {
+            "default": 0,
+            "title": "Analyzed Count",
+            "type": "integer"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -654,6 +659,11 @@
             "format": "uuid",
             "title": "Id",
             "type": "string"
+          },
+          "scored_opportunity_count": {
+            "default": 0,
+            "title": "Scored Opportunity Count",
+            "type": "integer"
           },
           "source_id": {
             "format": "uuid",
@@ -1746,8 +1756,27 @@
             "title": "Page Size",
             "type": "integer"
           },
+          "scored_count": {
+            "default": 0,
+            "title": "Scored Count",
+            "type": "integer"
+          },
+          "scoring_provider": {
+            "default": "fake",
+            "enum": [
+              "fake",
+              "openai_compatible"
+            ],
+            "title": "Scoring Provider",
+            "type": "string"
+          },
           "total": {
             "title": "Total",
+            "type": "integer"
+          },
+          "unscored_count": {
+            "default": 0,
+            "title": "Unscored Count",
             "type": "integer"
           }
         },
@@ -2107,6 +2136,252 @@
           "scored_at"
         ],
         "title": "OpportunityScoreView",
+        "type": "object"
+      },
+      "PresetApplyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "language": {
+            "default": "bilingual",
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "type": "string"
+          }
+        },
+        "title": "PresetApplyRequest",
+        "type": "object"
+      },
+      "PresetApplyResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "preset_id": {
+            "title": "Preset Id",
+            "type": "string"
+          },
+          "radar_id": {
+            "format": "uuid",
+            "title": "Radar Id",
+            "type": "string"
+          },
+          "radar_name": {
+            "title": "Radar Name",
+            "type": "string"
+          },
+          "sources_bound": {
+            "title": "Sources Bound",
+            "type": "integer"
+          },
+          "sources_created": {
+            "title": "Sources Created",
+            "type": "integer"
+          },
+          "sources_reused": {
+            "title": "Sources Reused",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "preset_id",
+          "radar_id",
+          "radar_name",
+          "sources_created",
+          "sources_reused",
+          "sources_bound"
+        ],
+        "title": "PresetApplyResponse",
+        "type": "object"
+      },
+      "PresetCatalogResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PresetRadarItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "PresetCatalogResponse",
+        "type": "object"
+      },
+      "PresetRadarItem": {
+        "additionalProperties": false,
+        "properties": {
+          "categories": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "description_en": {
+            "title": "Description En",
+            "type": "string"
+          },
+          "description_zh": {
+            "title": "Description Zh",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "keywords": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Keywords",
+            "type": "array"
+          },
+          "language": {
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "name_en": {
+            "title": "Name En",
+            "type": "string"
+          },
+          "name_zh": {
+            "title": "Name Zh",
+            "type": "string"
+          },
+          "radar_type": {
+            "enum": [
+              "policy",
+              "opportunity",
+              "academic",
+              "business",
+              "market"
+            ],
+            "title": "Radar Type",
+            "type": "string"
+          },
+          "region": {
+            "enum": [
+              "global",
+              "us",
+              "eu",
+              "un",
+              "cn"
+            ],
+            "title": "Region",
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/PresetSourceItem"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name_zh",
+          "name_en",
+          "description_zh",
+          "description_en",
+          "region",
+          "language",
+          "radar_type",
+          "categories",
+          "keywords",
+          "sources"
+        ],
+        "title": "PresetRadarItem",
+        "type": "object"
+      },
+      "PresetSourceItem": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "language": {
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "name_en": {
+            "title": "Name En",
+            "type": "string"
+          },
+          "name_zh": {
+            "title": "Name Zh",
+            "type": "string"
+          },
+          "poll_interval_minutes": {
+            "title": "Poll Interval Minutes",
+            "type": "integer"
+          },
+          "region": {
+            "enum": [
+              "global",
+              "us",
+              "eu",
+              "un",
+              "cn"
+            ],
+            "title": "Region",
+            "type": "string"
+          },
+          "source_family": {
+            "enum": [
+              "policy",
+              "opportunity",
+              "academic"
+            ],
+            "title": "Source Family",
+            "type": "string"
+          },
+          "source_type": {
+            "enum": [
+              "rss",
+              "url"
+            ],
+            "title": "Source Type",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name_zh",
+          "name_en",
+          "url",
+          "source_type",
+          "source_family",
+          "region",
+          "language",
+          "poll_interval_minutes"
+        ],
+        "title": "PresetSourceItem",
         "type": "object"
       },
       "RadarCreate": {
@@ -3314,6 +3589,220 @@
           "updated_at"
         ],
         "title": "UserResponse",
+        "type": "object"
+      },
+      "WebhookConfigResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "daily_digest_enabled": {
+            "title": "Daily Digest Enabled",
+            "type": "boolean"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "language": {
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "last_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error Code"
+          },
+          "last_sent_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Sent At"
+          },
+          "masked_target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Masked Target"
+          },
+          "min_score": {
+            "title": "Min Score",
+            "type": "integer"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "feishu",
+                  "dingtalk",
+                  "wecom",
+                  "serverchan",
+                  "pushplus",
+                  "slack",
+                  "discord",
+                  "generic"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          }
+        },
+        "required": [
+          "configured",
+          "provider",
+          "masked_target",
+          "language",
+          "enabled",
+          "min_score",
+          "daily_digest_enabled",
+          "last_sent_at",
+          "last_error_code"
+        ],
+        "title": "WebhookConfigResponse",
+        "type": "object"
+      },
+      "WebhookConfigUpsertRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "daily_digest_enabled": {
+            "default": true,
+            "title": "Daily Digest Enabled",
+            "type": "boolean"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "language": {
+            "default": "bilingual",
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "min_score": {
+            "default": 75,
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Min Score",
+            "type": "integer"
+          },
+          "provider": {
+            "enum": [
+              "feishu",
+              "dingtalk",
+              "wecom",
+              "serverchan",
+              "pushplus",
+              "slack",
+              "discord",
+              "generic"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "webhook_url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Url"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "WebhookConfigUpsertRequest",
+        "type": "object"
+      },
+      "WebhookTestResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "delivered": {
+            "title": "Delivered",
+            "type": "boolean"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "provider": {
+            "enum": [
+              "feishu",
+              "dingtalk",
+              "wecom",
+              "serverchan",
+              "pushplus",
+              "slack",
+              "discord",
+              "generic"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Code"
+          }
+        },
+        "required": [
+          "delivered",
+          "provider",
+          "status_code",
+          "error_code"
+        ],
+        "title": "WebhookTestResponse",
         "type": "object"
       }
     },
@@ -5004,6 +5493,23 @@
           },
           {
             "in": "query",
+            "name": "deadline_after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Deadline After"
+            }
+          },
+          {
+            "in": "query",
             "name": "deadline",
             "required": false,
             "schema": {
@@ -5017,6 +5523,26 @@
                 }
               ],
               "title": "Deadline"
+            }
+          },
+          {
+            "in": "query",
+            "name": "score_state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "scored",
+                    "unscored"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Score State"
             }
           }
         ],
@@ -5206,6 +5732,212 @@
         "summary": "Get Action Payload",
         "tags": [
           "opportunities"
+        ]
+      }
+    },
+    "/api/v1/presets": {
+      "get": {
+        "operationId": "list_presets_api_v1_presets_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "region",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "global",
+                    "us",
+                    "eu",
+                    "un",
+                    "cn"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Region"
+            }
+          },
+          {
+            "in": "query",
+            "name": "language",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "zh",
+                    "en",
+                    "bilingual"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Language"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresetCatalogResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Preset not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Free beta quota exceeded"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Presets",
+        "tags": [
+          "presets"
+        ]
+      }
+    },
+    "/api/v1/presets/{preset_id}/apply": {
+      "post": {
+        "operationId": "apply_preset_api_v1_presets__preset_id__apply_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "preset_id",
+            "required": true,
+            "schema": {
+              "title": "Preset Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PresetApplyRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresetApplyResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Preset not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Free beta quota exceeded"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Apply Preset",
+        "tags": [
+          "presets"
         ]
       }
     },
@@ -7299,6 +8031,229 @@
         "summary": "Update Me",
         "tags": [
           "users"
+        ]
+      }
+    },
+    "/api/v1/webhooks/config": {
+      "delete": {
+        "operationId": "delete_webhook_config_api_v1_webhooks_config_delete",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Webhook configuration not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Webhook Config",
+        "tags": [
+          "webhooks"
+        ]
+      },
+      "get": {
+        "operationId": "get_webhook_config_api_v1_webhooks_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Webhook configuration not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Webhook Config",
+        "tags": [
+          "webhooks"
+        ]
+      },
+      "put": {
+        "operationId": "upsert_webhook_config_api_v1_webhooks_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookConfigUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Webhook configuration not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Upsert Webhook Config",
+        "tags": [
+          "webhooks"
+        ]
+      }
+    },
+    "/api/v1/webhooks/test": {
+      "post": {
+        "operationId": "test_webhook_api_v1_webhooks_test_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Webhook configuration not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Test Webhook",
+        "tags": [
+          "webhooks"
         ]
       }
     }

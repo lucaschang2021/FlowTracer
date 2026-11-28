@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -887,7 +888,7 @@ class TestRestSurface:
 
 class TestMigrationCycle:
     def run_alembic(self, *args: str) -> subprocess.CompletedProcess[str]:
-        command = ["python", "-m", "alembic", *args]
+        command = [sys.executable, "-m", "alembic", *args]
         return subprocess.run(  # noqa: S603 - fixed local command
             command,
             cwd=BACKEND,
@@ -991,7 +992,7 @@ class TestMigrationCycle:
         restored = self.run_alembic("upgrade", "head")
         assert restored.returncode == 0, restored.stderr
         after = self.run_alembic("current")
-        assert "20261006_0009" in after.stdout
+        assert "20261127_0012" in after.stdout
 
 
 def test_opportunity_task_and_beat_schedule(monkeypatch: pytest.MonkeyPatch) -> None:

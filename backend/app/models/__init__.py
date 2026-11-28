@@ -21,6 +21,7 @@ from app.models.opportunity import (
     OpportunityItem,
     OpportunityScore,
 )
+from app.models.saas import UserWebhookConfig, WebhookAlertDelivery
 
 __all__ = [
     "AIUsageRecord",
@@ -44,4 +45,6 @@ __all__ = [
     "SourceAcquisitionState",
     "SourceArtifact",
     "User",
+    "UserWebhookConfig",
+    "WebhookAlertDelivery",
 ]

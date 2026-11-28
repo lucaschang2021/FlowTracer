@@ -20,6 +20,7 @@ from app.services.acquisition_types import (
     ParseResult,
     RawCandidate,
 )
+from app.services.pdf_parser import extract_pdf_text
 from app.services.url_normalization import normalize_source_url
 
 
@@ -170,7 +171,44 @@ def _decode_html(body: bytes, content_type: str) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+def _fallback_pdf_title(raw_text: str) -> str | None:
+    first_line = next((line.strip() for line in raw_text.split("\n") if line.strip()), "")
+    if len(first_line) <= 160:
+        return first_line or None
+    clipped = first_line[:160]
+    if first_line[160:161] and not first_line[160:161].isspace():
+        cut = clipped.rfind(" ")
+        if cut >= 40:
+            clipped = clipped[:cut]
+    return clipped.rstrip() or first_line[:160]
+
+
+def parse_pdf(response: FetchResponse, source_normalized_url: str) -> ParseResult:
+    extracted = extract_pdf_text(response.body)
+    raw_text = normalize_text(extracted.text)
+    if not raw_text:
+        raise CollectionError("empty_content", "PDF contains no readable text")
+    canonical = _canonical_url(response.final_url, response.final_url)
+    title = normalize_text(extracted.title) if extracted.title else _fallback_pdf_title(raw_text)
+    metadata = {"page_count": extracted.page_count} if extracted.page_count else {}
+    return ParseResult(
+        candidates=[
+            RawCandidate(
+                external_id=source_normalized_url,
+                canonical_url=canonical,
+                raw_text=raw_text,
+                content_type=response.content_type,
+                title=title,
+                metadata=metadata,
+            )
+        ]
+    )
+
+
 def parse_html(response: FetchResponse, source_normalized_url: str) -> ParseResult:
+    media_type = response.content_type.split(";", 1)[0].strip().lower()
+    if media_type == "application/pdf":
+        return parse_pdf(response, source_normalized_url)
     parser = _ReadableHTMLParser()
     try:
         parser.feed(_decode_html(response.body, response.content_type))

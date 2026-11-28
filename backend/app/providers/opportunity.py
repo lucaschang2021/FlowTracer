@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from app.core.config import Settings
 from app.domains.opportunity_policy import ALL_DIMENSIONS
+from app.domains.policy_tender_grant_policy import is_policy_evaluation_request
 from app.domains.provider_ports import (
     OpportunityEvaluationProvider,
     OpportunityEvaluationRequest,
@@ -23,7 +24,7 @@ from app.domains.provider_ports import (
     ProviderResponse,
     ProviderUsage,
 )
-from app.providers.analysis import _non_negative_int, _reject_constant
+from app.providers.analysis import _non_negative_int, _reject_constant, _strip_json_code_fence
 
 MAX_AI_RESPONSE_BYTES = 256 * 1024
 MAX_AI_RAW_READ_BYTES = MAX_AI_RESPONSE_BYTES + 1
@@ -87,6 +88,9 @@ class OpenAICompatibleOpportunityProvider:
         self.model = settings.ai_model
         self._url = f"{settings.ai_base_url.rstrip('/')}/chat/completions"
         self._api_key = settings.ai_api_key.get_secret_value()
+        self._response_format: Literal["json_schema", "json_object", "text"] = (
+            settings.ai_response_format
+        )
         self._client = client
 
     async def evaluate(
@@ -95,11 +99,23 @@ class OpenAICompatibleOpportunityProvider:
         *,
         repair_error: str | None = None,
     ) -> ProviderResponse:
-        body = {
+        policy_profile = is_policy_evaluation_request(
+            radar_name=request.radar_name,
+            radar_goal=request.radar_goal,
+            radar_keywords=request.radar_keywords,
+        )
+        body: dict[str, Any] = {
             "model": self.model,
             "temperature": 0,
             "messages": [
-                {"role": "system", "content": _system_message(repair_error)},
+                {
+                    "role": "system",
+                    "content": _system_message(
+                        repair_error,
+                        policy_profile=policy_profile,
+                        response_format=self._response_format,
+                    ),
+                },
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -107,15 +123,10 @@ class OpenAICompatibleOpportunityProvider:
                     ),
                 },
             ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "flowtracer_opportunity",
-                    "strict": True,
-                    "schema": _strict_output_schema(),
-                },
-            },
         }
+        response_format_payload = _build_response_format(self._response_format)
+        if response_format_payload is not None:
+            body["response_format"] = response_format_payload
         chunks = await self._post(body)
         return _parse_response(chunks)
 
@@ -160,11 +171,48 @@ class OpenAICompatibleOpportunityProvider:
                 await client.aclose()
 
 
-def _system_message(repair_error: str | None) -> str:
-    system = (
-        "Return only one JSON object matching the supplied strict schema. "
-        "Do not include markdown or additional fields."
-    )
+def _build_response_format(
+    response_format: Literal["json_schema", "json_object", "text"],
+) -> dict[str, Any] | None:
+    if response_format == "json_schema":
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "flowtracer_opportunity",
+                "strict": True,
+                "schema": _strict_output_schema(),
+            },
+        }
+    if response_format == "json_object":
+        return {"type": "json_object"}
+    return None
+
+
+def _system_message(
+    repair_error: str | None,
+    *,
+    policy_profile: bool = False,
+    response_format: Literal["json_schema", "json_object", "text"] = "json_schema",
+) -> str:
+    if response_format == "json_schema":
+        system = (
+            "Return only one JSON object matching the supplied strict schema. "
+            "Do not include markdown or additional fields."
+        )
+    else:
+        dims = ", ".join(f"{name} (int 0-100)" for name in ALL_DIMENSIONS)
+        system = (
+            f"Return only one valid JSON object with exact keys: {dims}, "
+            "reason (string). Do not include markdown or additional fields."
+        )
+    if policy_profile:
+        system += (
+            " Evaluate this bilingual (CN/EN) policy, public tender, or grant notice against the "
+            "radar goal: fit=relevance and eligibility fit, expected_value=funding or contract "
+            "value, time_to_delivery=deadline feasibility and urgency, completion_probability and "
+            "low ambiguity=clarity and actionability, competition=applicant competitiveness, "
+            "risk=compliance and execution risk. Keep reason concise and read-only."
+        )
     if repair_error:
         system += f" Repair the prior response using this validation summary: {repair_error[:300]}"
     return system
@@ -257,7 +305,9 @@ def _parse_response(chunks: list[bytes]) -> ProviderResponse:
         raise ProviderError(
             "ai_invalid_output", "AI returned invalid output", retryable=False
         ) from None
-    return ProviderResponse(content, ProviderUsage(prompt, completion, total))
+    return ProviderResponse(
+        _strip_json_code_fence(content), ProviderUsage(prompt, completion, total)
+    )
 
 
 def build_opportunity_provider(settings: Settings) -> OpportunityEvaluationProvider:

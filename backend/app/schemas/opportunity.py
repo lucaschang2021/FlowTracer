@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict
 
 OpportunityStatus = Literal["active", "expired", "removed", "rejected"]
 OpportunityRecommendation = Literal["act_now", "review", "watch", "dismiss"]
+OpportunityScoreState = Literal["scored", "unscored"]
+ScoringProviderName = Literal["fake", "openai_compatible"]
 
 
 class OpportunityScoreView(BaseModel):
@@ -78,6 +80,9 @@ class OpportunityPage(BaseModel):
     page: int
     page_size: int
     total: int
+    scored_count: int = 0
+    unscored_count: int = 0
+    scoring_provider: ScoringProviderName = "fake"
 
 
 class ActionPayloadResponse(BaseModel):

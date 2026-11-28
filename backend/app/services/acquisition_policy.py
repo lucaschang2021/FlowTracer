@@ -67,6 +67,7 @@ class OperatorSitePolicy:
             "application/atom+xml",
             "application/xml",
             "text/xml",
+            "application/pdf",
         }
     )
     allow_paths: tuple[str, ...] = ()

@@ -9,9 +9,11 @@ from app.api.v1.routes.intelligence import router as intelligence_router
 from app.api.v1.routes.memory import bookmark_router, memory_router
 from app.api.v1.routes.notifications import router as notifications_router
 from app.api.v1.routes.opportunities import router as opportunities_router
+from app.api.v1.routes.presets import router as presets_router
 from app.api.v1.routes.radars import router as radars_router
 from app.api.v1.routes.sources import router as sources_router
 from app.api.v1.routes.users import router as users_router
+from app.api.v1.routes.webhooks import router as webhooks_router
 from app.api.v1.routes.websocket import router as websocket_router
 
 api_router = APIRouter()
@@ -32,4 +34,6 @@ api_router.include_router(bookmark_router, prefix="/bookmarks", tags=["bookmarks
 api_router.include_router(memory_router, prefix="/memory", tags=["memory"])
 api_router.include_router(notifications_router, prefix="/notifications", tags=["notifications"])
 api_router.include_router(opportunities_router, prefix="/opportunities", tags=["opportunities"])
+api_router.include_router(presets_router, prefix="/presets", tags=["presets"])
+api_router.include_router(webhooks_router, prefix="/webhooks", tags=["webhooks"])
 api_router.include_router(websocket_router, prefix="/ws", tags=["websocket"])

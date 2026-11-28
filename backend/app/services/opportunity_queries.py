@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, exists, func, select
@@ -21,6 +22,8 @@ from app.models.opportunity import (
     OpportunityItem,
     OpportunityScore,
 )
+
+OpportunityScoreState = Literal["scored", "unscored"]
 
 
 def _not_found() -> AppError:
@@ -64,21 +67,27 @@ def _score_filter_exists(
     return exists(condition.correlate(OpportunityItem))
 
 
-async def list_opportunities(
-    session: AsyncSession,
+def _has_score_exists(*, radar_id: UUID | None) -> ColumnElement[bool]:
+    condition = select(OpportunityScore.id).where(
+        OpportunityScore.opportunity_id == OpportunityItem.id
+    )
+    if radar_id is not None:
+        condition = condition.where(OpportunityScore.radar_id == radar_id)
+    return exists(condition.correlate(OpportunityItem))
+
+
+def _base_predicates(
     *,
     user_id: UUID,
-    page: int,
-    page_size: int,
     radar_id: UUID | None,
     status: str | None,
     recommendation: str | None,
     min_score: Decimal | None,
     currency: str | None,
     deadline_before: datetime | None,
-) -> tuple[list[tuple[OpportunityItem, OpportunityScore | None]], int]:
-    latest = _latest_score_id_subquery(radar_id)
-    predicates = [OpportunityItem.user_id == user_id]
+    deadline_after: datetime | None,
+) -> list[ColumnElement[bool]]:
+    predicates: list[ColumnElement[bool]] = [OpportunityItem.user_id == user_id]
     if radar_id is not None:
         # Radar scope bounds the opportunity set itself: only sources that the radar
         # actually monitors belong to its view.
@@ -96,6 +105,9 @@ async def list_opportunities(
         predicates.append(OpportunityItem.status == status)
     if currency is not None:
         predicates.append(OpportunityItem.currency == currency)
+    if deadline_after is not None:
+        predicates.append(OpportunityItem.deadline.is_not(None))
+        predicates.append(OpportunityItem.deadline >= deadline_after)
     if deadline_before is not None:
         predicates.append(OpportunityItem.deadline.is_not(None))
         predicates.append(OpportunityItem.deadline <= deadline_before)
@@ -105,6 +117,80 @@ async def list_opportunities(
                 radar_id=radar_id, recommendation=recommendation, min_score=min_score
             )
         )
+    return predicates
+
+
+async def opportunity_score_counts(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    radar_id: UUID | None,
+    status: str | None,
+    recommendation: str | None,
+    min_score: Decimal | None,
+    currency: str | None,
+    deadline_before: datetime | None,
+    deadline_after: datetime | None = None,
+) -> tuple[int, int]:
+    """Return ``(scored_count, unscored_count)`` for the scope ignoring ``score_state``."""
+    base = _base_predicates(
+        user_id=user_id,
+        radar_id=radar_id,
+        status=status,
+        recommendation=recommendation,
+        min_score=min_score,
+        currency=currency,
+        deadline_before=deadline_before,
+        deadline_after=deadline_after,
+    )
+    base_total = int(
+        await session.scalar(select(func.count()).select_from(OpportunityItem).where(*base)) or 0
+    )
+    if base_total == 0:
+        return 0, 0
+    if recommendation is not None or min_score is not None:
+        return base_total, 0
+    scored = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(OpportunityItem)
+            .where(*base, _has_score_exists(radar_id=radar_id))
+        )
+        or 0
+    )
+    return scored, max(0, base_total - scored)
+
+
+async def list_opportunities(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    page: int,
+    page_size: int,
+    radar_id: UUID | None,
+    status: str | None,
+    recommendation: str | None,
+    min_score: Decimal | None,
+    currency: str | None,
+    deadline_before: datetime | None,
+    deadline_after: datetime | None = None,
+    score_state: OpportunityScoreState | None = None,
+) -> tuple[list[tuple[OpportunityItem, OpportunityScore | None]], int]:
+    latest = _latest_score_id_subquery(radar_id)
+    predicates = _base_predicates(
+        user_id=user_id,
+        radar_id=radar_id,
+        status=status,
+        recommendation=recommendation,
+        min_score=min_score,
+        currency=currency,
+        deadline_before=deadline_before,
+        deadline_after=deadline_after,
+    )
+    if score_state == "scored":
+        predicates.append(_has_score_exists(radar_id=radar_id))
+    elif score_state == "unscored":
+        predicates.append(~_has_score_exists(radar_id=radar_id))
     total = int(
         await session.scalar(select(func.count()).select_from(OpportunityItem).where(*predicates))
         or 0
@@ -114,7 +200,13 @@ async def list_opportunities(
             select(OpportunityItem, OpportunityScore)
             .outerjoin(OpportunityScore, OpportunityScore.id == latest)
             .where(*predicates)
-            .order_by(OpportunityItem.created_at.desc(), OpportunityItem.id.desc())
+            .order_by(
+                OpportunityScore.id.is_(None).asc(),
+                OpportunityScore.overall_score.is_(None).asc(),
+                OpportunityScore.overall_score.desc(),
+                OpportunityItem.created_at.desc(),
+                OpportunityItem.id.desc(),
+            )
             .offset((page - 1) * page_size)
             .limit(page_size)
         )

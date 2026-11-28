@@ -30,6 +30,8 @@ EXPECTED_PATHS = {
     "/api/v1/opportunities",
     "/api/v1/opportunities/{opportunity_id}",
     "/api/v1/opportunities/{opportunity_id}/action-payload",
+    "/api/v1/presets",
+    "/api/v1/presets/{preset_id}/apply",
     "/api/v1/radars",
     "/api/v1/radars/{radar_id}",
     "/api/v1/radars/{radar_id}/pause",
@@ -45,6 +47,8 @@ EXPECTED_PATHS = {
     "/api/v1/sources/{source_id}/resume",
     "/api/v1/sources/{source_id}/runs",
     "/api/v1/users/me",
+    "/api/v1/webhooks/config",
+    "/api/v1/webhooks/test",
 }
 
 

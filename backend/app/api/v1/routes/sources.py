@@ -15,10 +15,15 @@ from app.models.entities import (
     SourceType,
     User,
 )
-from app.schemas.acquisition import CollectionQueuedResponse, CollectionRunPage
+from app.schemas.acquisition import (
+    CollectionQueuedResponse,
+    CollectionRunPage,
+    CollectionRunResponse,
+)
 from app.schemas.errors import documented_error
 from app.schemas.resources import SourceCreate, SourcePage, SourceResponse, SourceUpdate
 from app.services import acquisition, resources
+from app.services.collection_run_metrics import collection_run_analysis_counts
 
 router = APIRouter(
     responses={
@@ -181,6 +186,17 @@ async def list_source_runs(
         status=status_filter,
         trigger_type=trigger_type,
     )
-    return CollectionRunPage.model_validate(
-        {"items": items, "page": page, "page_size": page_size, "total": total}
+    counts = await collection_run_analysis_counts(session, [run.id for run in items])
+    return CollectionRunPage(
+        items=[
+            CollectionRunResponse.from_run(
+                run,
+                analyzed_count=counts.get(run.id, (0, 0))[0],
+                scored_opportunity_count=counts.get(run.id, (0, 0))[1],
+            )
+            for run in items
+        ],
+        page=page,
+        page_size=page_size,
+        total=total,
     )

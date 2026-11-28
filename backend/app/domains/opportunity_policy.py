@@ -15,6 +15,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 PROFILE_VERSION = "freelance-v1"
+POLICY_PROFILE_VERSION = "policy-tender-grant-v1"
+SUPPORTED_PROFILE_VERSIONS = (PROFILE_VERSION, POLICY_PROFILE_VERSION)
 SCORE_VERSION = "opportunity-score-v1"
 PAYLOAD_VERSION = "opportunity-action-v1"
 EVALUATION_PROMPT_VERSION = "opportunity-eval-v1"

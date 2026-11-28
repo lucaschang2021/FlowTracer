@@ -179,6 +179,7 @@ _DEFAULT_CONTENT_TYPES = [
     "application/atom+xml",
     "application/xml",
     "text/xml",
+    "application/pdf",
 ]
 
 

@@ -1,0 +1,166 @@
+name: flowtracer-saas
+
+services:
+  api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    image: flowtracer-backend:saas
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --no-access-log
+    environment: &saas-backend-environment
+      FLOWTRACER_ENV: ${FLOWTRACER_ENV:-production}
+      FLOWTRACER_LOG_LEVEL: ${FLOWTRACER_LOG_LEVEL:-INFO}
+      FLOWTRACER_APP_VERSION: ${FLOWTRACER_APP_VERSION:-0.1.0}
+      FLOWTRACER_API_HOST: 0.0.0.0
+      FLOWTRACER_API_PORT: "8000"
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
+      ALLOW_LOCAL_LLM_HTTP: ${ALLOW_LOCAL_LLM_HTTP:-false}
+      DATABASE_URL: postgresql+asyncpg://flowtracer:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/flowtracer
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (>=32 bytes)}
+      ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-15}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      JWT_ISSUER: ${JWT_ISSUER:-flowtracer-api}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-flowtracer-desktop}
+      AI_PROVIDER: ${AI_PROVIDER:-fake}
+      AI_MODEL: ${AI_MODEL:-flowtracer-fake-v1}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_RESPONSE_FORMAT: ${AI_RESPONSE_FORMAT:-json_schema}
+      AI_INPUT_COST_PER_MILLION: ${AI_INPUT_COST_PER_MILLION:-0}
+      AI_OUTPUT_COST_PER_MILLION: ${AI_OUTPUT_COST_PER_MILLION:-0}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fake}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-flowtracer-fake-embedding-v1}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_INPUT_COST_PER_MILLION: ${EMBEDDING_INPUT_COST_PER_MILLION:-0}
+      EMBEDDING_CHUNK_SIZE: ${EMBEDDING_CHUNK_SIZE:-1200}
+      EMBEDDING_CHUNK_OVERLAP: ${EMBEDDING_CHUNK_OVERLAP:-200}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${FLOWTRACER_BIND_HOST:-127.0.0.1}:${FLOWTRACER_API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    image: flowtracer-backend:saas
+    command:
+      - celery
+      - --quiet
+      - -A
+      - app.tasks.celery_app:celery_app
+      - worker
+      - --loglevel=WARNING
+    environment: *saas-backend-environment
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "celery -A app.tasks.celery_app:celery_app inspect ping -d celery@$${HOSTNAME} --timeout 4 | grep -q pong"
+      interval: 10s
+      timeout: 6s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    image: flowtracer-backend:saas
+    command:
+      - celery
+      - --quiet
+      - -A
+      - app.tasks.celery_app:celery_app
+      - beat
+      - --schedule
+      - /tmp/flowtracer-celerybeat-schedule
+      - --pidfile
+      - /tmp/flowtracer-celerybeat.pid
+      - --loglevel=WARNING
+    environment: *saas-backend-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "test -f /tmp/flowtracer-celerybeat.pid && kill -0 $$(cat /tmp/flowtracer-celerybeat.pid)"
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  postgres:
+    image: pgvector/pgvector:0.8.6-pg16-bookworm
+    environment:
+      POSTGRES_DB: flowtracer
+      POSTGRES_USER: flowtracer
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowtracer -d flowtracer"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.11-alpine3.21
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:

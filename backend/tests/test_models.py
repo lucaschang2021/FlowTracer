@@ -34,6 +34,8 @@ EXPECTED_TABLES = {
     "opportunities",
     "opportunity_scores",
     "opportunity_action_payloads",
+    "user_webhook_configs",
+    "webhook_alert_deliveries",
 }
 
 EXPECTED_ENUMS = {
@@ -131,6 +133,11 @@ EXPECTED_INDEXES = {
     },
     "opportunity_scores": {"ix_opportunity_scores_radar"},
     "opportunity_action_payloads": set(),
+    "user_webhook_configs": {"ix_user_webhook_configs_enabled_digest"},
+    "webhook_alert_deliveries": {
+        "ix_webhook_alert_deliveries_user_status_next",
+        "ix_webhook_alert_deliveries_status_claimed",
+    },
 }
 
 EXPECTED_UNIQUES = {
@@ -222,6 +229,16 @@ EXPECTED_CHECKS = {
         "recommendation",
     ),
     "opportunity_action_payloads": ("jsonb_typeof(payload)", "pg_column_size(payload)"),
+    "user_webhook_configs": (
+        "provider",
+        "serverchan",
+        "pushplus",
+        "language",
+        "min_score",
+        "webhook_url",
+        "consecutive_alert_failures",
+    ),
+    "webhook_alert_deliveries": ("status", "attempts"),
 }
 
 EXPECTED_FOREIGN_KEYS = {
@@ -294,6 +311,13 @@ EXPECTED_FOREIGN_KEYS = {
     },
     "opportunity_action_payloads": {
         (("opportunity_score_id",), "opportunity_scores", ("id",), "CASCADE"),
+    },
+    "user_webhook_configs": {
+        (("user_id",), "users", ("id",), "CASCADE"),
+    },
+    "webhook_alert_deliveries": {
+        (("notification_id",), "notifications", ("id",), "CASCADE"),
+        (("user_id",), "users", ("id",), "CASCADE"),
     },
 }
 

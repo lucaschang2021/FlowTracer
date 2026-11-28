@@ -664,7 +664,7 @@ async def test_pg_old_0010_upgrade_to_0011_preserves_data_and_fresh_install(
         clean_up = _run_alembic("upgrade", "head")
         assert clean_up.returncode == 0, clean_up.stderr
         current = _run_alembic("current")
-        assert "20261125_0011" in current.stdout
+        assert "20261127_0012" in current.stdout
         check = _run_alembic("check")
         assert check.returncode == 0, check.stderr
     finally:

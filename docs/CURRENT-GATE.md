@@ -1,11 +1,102 @@
 # FlowTracer 当前阶段闸门
 
-更新时间：2026-10-25（G4 安装候选验收）。
+更新时间：2026-11-28（公网 Web 公测与仓库主分支同步）。
+
+## Web 公测部署与验收范围
+
+公网部署已推进至 `feat/vercel-zero-card@deda16f`（经 `73df045` → `22ca45c` → `e5ea15a` → `deda16f`，基于已复审的 `c41645a`）：
+- `73df045` / `22ca45c`：Vercel 同源前后端 + Neon PostgreSQL + Upstash Redis 公网冒烟通过（注册、刷新会话、导入雷达、Federal Register 200 抓 / 154 入库 / 46 跳过、机会页首屏优先展示已评分卡片与 `演示评分` 标识、星图空白平移与阻尼缩放、窄屏 0 横向滚动）。
+- `e5ea15a`：线上复测确认 Grants.gov 旧 RSS 已永久失效（TLS 证书链失败且页面退化为 HTML SPA），替换为官方 NSF 即将截止资助项目 RSS（线上实测 4/4 `succeeded` 并即时评分）；修复 SAM.gov 301 重定向越界（旧 `site_policy_denied` 已消除，当前收尾阶段仍存在 `internal_collection_error` 待单独排查）；加固 `SafeFetcher` IPv4 优先与 TLS 证书失败非重试。
+- `deda16f`：新增个人微信双通道（Server酱 `serverchan` / PushPlus `pushplus`，Alembic 扩展迁移 `20261127_0012` 已自动升库）、Vercel Production 静态定时任务 `scheduled-collect`（每 4 小时）与 `daily-digest`（每日 08:30 CST）及 `CRON_SECRET` 保护的同批真模型重评接口。本地后端 `ruff`/`mypy`/`architecture_gate`（`p0_total=0, introduced=0`）/`test_contract_freeze` 全过，`pytest` 250/250，前端 `tsc`/`vitest` 43/43/`vite build` 通过。
+- 仍待公网配置与实测：在 Vercel 配置 `CRON_SECRET` 验收定时执行、接入真实 `openai_compatible` 大模型做同批原文评分对照、实测真实个人微信/群机器人送达。桌面发行沿用独立验收记录。
+
+[公网入口](https://flowtracer-beta.vercel.app) · [部署配置与健康检查](CLOUD-FREE-DEPLOY.md)
+
+## Wave 6 本地复审
+
+总控签发 6.2 Astra 对 `feat/saas-web-mvp@c41645aa30aee11965810aca25d0d25905cfdbb8` 的独立复审。基线 `fb6a70b94051faa96f250fea897bfb3e8d0b8a7c`。本轮核对两个 Webhook P1、0010 升级切换规则和对应回归，可使用现有镜像运行独立、仅回环可访问的临时实库。功能分支推送另需用户授权。
+
+**裁定：功能分支推送技术 GO，P0=0、P1=0，保留一项 P2。** 本结论适用上述精确提交。公网部署、真实第三方 Webhook 端点送达及持续采集仍待独立验收。
+
+| 上轮问题 | 本轮证据 |
+| --- | --- |
+| 慢批次重复推送及旧领取回写 | PostgreSQL 测试中 39 条通知送出 39 次。前 38 条各模拟耗时 8 秒，第 39 条在第 304 秒领取，重叠调度额外发送 0 条。旧领取的迟到回写无法覆盖下一次领取结果。见 `backend/tests/test_saas_postgres_e2e.py:1519`、`:1581`。 |
+| 停用、删除或轮换后继续使用旧配置 | 每次领取重新读配置；实库测试覆盖两次领取之间停用、删除、轮换地址，以及旧目标成功和失败时的新目标状态。已领取且已在发送中的请求可以完成。见 `backend/app/services/webhook_delivery_store.py:253`、`backend/tests/test_saas_postgres_e2e.py:1757`。 |
+| 0010 升级后历史重放 | 已有 `last_sent_at` 的配置只选创建时间严格晚于该时刻的未跟踪未读通知；无该值的配置使用初始回看窗口。旧版没有逐条回执，因此创建时间等于或早于分界线的历史漏发也不会自动补送。见 `backend/alembic/versions/20261125_0011_webhook_delivery_tracking.py:47`、`backend/tests/test_saas_postgres_e2e.py:616`。 |
+
+剩余 P2：旧请求在途时，如果用户删除配置，随即用完全相同的供应商和地址重建，旧请求仍可能把错误和退避时间写到新配置。用真实 ORM 和内存 SQLite 确认旧配置的匹配条件仍命中新记录。后续可按配置创建代次匹配，并覆盖同地址重建用例。见 `backend/app/services/webhook_delivery_store.py:80`。
+
+总控独立使用 PostgreSQL 16.15、pgvector 0.8.6、Redis 7.4.11 复跑。Alembic 空库升级至 0011，模型校验无差异；专项实库验收 7/7，另一个全新数据库中的既有六套回归 96/96（4 项警告），共 103/103。发送器为模拟端点。两套数据库所在的专属容器均已清理，按本轮标签复核残留为 0。此次仅更新本地闸门记录。
+
+## Wave 5 本地验收
+
+总控签发基于 `feat/saas-web-mvp@ab50387` 的 20 个修复文件的本地验收。使用已有镜像与独立临时 PostgreSQL 16、pgvector 和 Redis，执行新增 6 项实库测试以及 opportunity、resources、intelligence、notifications、alpha_e2e、acquisition_change 六套回归。通过后清理专属容器、本地提交修复并对该提交独立复审。
+
+验收通过，签发 6.2 Astra 对本地提交 `fb6a70b94051faa96f250fea897bfb3e8d0b8a7c` 的独立复审，父提交 `ab50387`。使用 PostgreSQL 16.15、pgvector 0.8.6、Redis 7.4.11，新增实库测试 6/6。既有六套首轮 94/96，两个迁移子进程误选系统 Python；改用当前测试解释器后，从另一组全新容器复跑 96/96（4 项警告）。两轮均按所有者标签与 ID 清理，专属容器残留均为 0。Web API 15/15、Rust 桌面截止窗口定向测试 1/1、OpenAPI 快照通过。Webhook 使用模拟发送器。
+
+**总控与 6.2 Astra 复审结论为 NO-GO。** 已实测通过旧 0010 带数据升级、失败账户与正常账户公平派发，以及两连接逆序提交后的补送。冻结功能分支推送与对外公测。以下行号对应 `fb6a70b`。
+
+| 级别 | 证据 | 复验条件 |
+| --- | --- | --- |
+| P1 | `backend/app/services/webhook_dispatch.py:498` 在批首取一次时间，后续所有通知均以此作为领取时间。用候选派发器、SQLite 和模拟发送器，前 38 条各按 8 秒计，第 39 条领取时已距离批首 304 秒。领取超时阈值为 300 秒，第二个派发任务同时发出了第 39 条。39 条通知产生 40 次发送。台账完成更新只按通知 ID 定位（`backend/app/services/webhook_delivery_store.py:218`）。 | 每次实际领取时单独计时，回写须对应当前这次领取。慢批次与第二个任务重叠时，第 39 条只发送一次，过期任务不能覆盖后续投递结果。 |
+| P1 | `backend/app/services/webhook_dispatch.py:521`、`:533` 对每条通知复用批首读到的目标配置。用两条通知验证，在第一条的模拟发送器内提交停用后，尚未领取的第二条仍被发送。已轮换的旧地址也走同一代码路径。 | 每条领取时读取有效配置及目标，验证在两次领取间停用、删除和轮换。已撤销的目标不再接收后续通知，旧配置的回写不能覆盖新配置。 |
+| P2 | 0010 的旧配置只有最近发送时间，0011 的逐条台账初始为空，首次选择可重放近 24 小时已投递但仍未读的通知（`backend/app/services/webhook_delivery_store.py:84`）。 | 明确升级切换时对历史通知的补发规则，用已送未读、未送未读和新通知验证。 |
+
+## 2026-11-25 修复候选复审
+
+总控签发本地复审，分支为 `feat/saas-web-mvp`，前次候选为 `8bae54dee2881a1264279eb2f4b9234c541c756f`，本次候选为 `ab503875f15de7a8c24303eef531da835cf84b70`。范围包括三次修复提交、12 项既有问题、旧数据库升级兼容性及交接测试证据，并裁定该候选的功能分支推送申请。
+
+**裁定为 NO-GO，暂缓将本候选推至 `origin/feat/saas-web-mvp`。** 本地远端跟踪引用为 `8501c72`，正常推送会发布 4 个提交，含 `8bae54d` 的 README。该分支已被 README 用作公测用户的克隆入口。下列三项 P1 阻止放行，行号对应 `ab50387`。
+
+| P1 | 复核证据 | 放行前的复验 |
+| --- | --- | --- |
+| 已使用旧版 0010 的数据库不会获得三个新列 | 远端跟踪提交已有 `20261123_0010`。候选在同一迁移中追加通知游标及摘要三列，而 ORM 直接读取它们。实测 Alembic 从旧 0010 到当前 head 为 **0 步**。见 `backend/alembic/versions/20261123_0010_saas_webhook_configs.py:40`。 | 保留旧 0010 的定义，新增后继迁移。用旧提交实际升级至 0010，写入示例配置，再以新候选升级，验证字段、原数据与 Webhook 读写。同时覆盖空库安装。 |
+| 一个账户投递失败可阻塞其他账户 | 调度按全局时间取最早 50 条，失败后只在这 50 条中跳过该账户。使用候选派发函数、SQLite 和模拟发送器，A 有最早 50 条且首条持续失败，B 有第 51 条且发送器正常。连续三轮只尝试 A 的首条，B 被尝试 0 次。见 `backend/app/services/webhook_dispatch.py:494`。 | 为不同账户保留处理机会，给失败项退避。A 故障期间 B 须能送达，A 恢复后积压须能补送。 |
+| 已提交的通知可能永久落在游标之前 | 通知时间默认取 PostgreSQL 的事务开始时间。若先开始的事务后提交，派发器可先送达另一事务的通知并推进游标。用候选查询和 SQLite 模拟该可见顺序，旧时间的通知已入库但未被查询选中。见 `backend/app/models/notification.py:86`、`backend/app/services/webhook_dispatch.py:467`。 | 按通知身份可靠跟踪待发与送达；用两个 PostgreSQL 连接逆序提交，再以重叠派发任务核对漏发和重复投递。 |
+
+**其他复审发现**
+
+- P2：同账户并发导入同一模板时，雷达和来源的存在性在配额锁之前查询；后一请求可能错误返回 429 或撞上唯一约束。应按当次事务的最新状态判定复用。见 `backend/app/services/saas_presets.py:253`。
+- P2：重新导入旧模板时，复用的 URL 来源只补评分配置，旧 `single_page` 和空采集配置仍会保留。应验证升级前的默认来源能发现详情，同时保留用户主动设置。见 `backend/app/services/saas_presets.py:198`。
+- P2：复用来源时可覆盖用户显式选择。实测 `policy_profile_enabled=false` 及 `profile_version=freelance-v1` 两种来源经合并后均改按政策规则评分，影响已绑定它们的雷达。见 `backend/app/services/saas_presets.py:72`。
+- P2：Web 临期筛选已传双边时间窗口；桌面 IPC 丢弃 `deadlineAfter`，会把仍标为 active 的过期公告计入列表和总数。测试还断言该字段被丢弃。见 `frontend/src/api/desktop.ts:128`、`frontend/src/api/web.test.ts:1088`。
+- 每日额度按 `Analysis` 记录计数；机会评分另行调用模型。部署说明应明确这个额度的成本覆盖范围。见 `backend/app/services/saas_quotas.py:99`、`docs/CLOUD-FREE-DEPLOY.md:222`。
+
+**本轮验证与交接证据**
+
+- 总控在候选源码上独立复跑：模板/配额 ORM、Webhook 和 SaaS 路由共 26 项通过，日期、预算、多字体 PDF 和无标题 PDF 定向 6 项通过。Web API 15 项、TypeScript、OpenAPI 快照和提交差异空白检查通过。Compose 静态配置缺密钥退出 1，提供测试值退出 0，API、PostgreSQL、Redis 的默认发布端口均绑定回环地址。
+- 交接方报告 PostgreSQL 16 新库验证包括 5 个模板、14 个来源、19 条绑定，核心五套 84/84，另跑的采集变更套件 10/12。后两项固定 `attempt_started_at` 为 2026-10-05 并与实际完成时间相减，已超过 int32 毫秒范围。这些用法在基线即存在；应修复测试时钟并复跑。交接所述 `verify_pg_e2e.py` 未随候选提交，本次没有独立复跑这份脚本、真实 PostgreSQL 或公网投递。
+
+## Free Beta Web SaaS 分支审阅
+
+总控签发本地审阅。分支为 `feat/saas-web-mvp`，基线为 `7751f39d765aa56fa2252b0d12c1a731a4e1417e`，候选为 `8bae54dee2881a1264279eb2f4b9234c541c756f`。范围包括四个提交的代码、迁移、接口契约、部署配置、中英 README 及本地定向验证。合并和公测部署须另行裁定。
+
+**总控结论为 NO-GO。** 下表记录本候选的 6 项 P1。完成修复及对应回归后重新审阅。
+
+| P1 | 证据（行号基于 `8bae54d`） | 复验条件 |
+| --- | --- | --- |
+| 首次应用模板违反外键 | `backend/app/services/saas_presets.py:254`。新来源和绑定在同一次 flush 中写入。用候选 ORM 和立即外键做本地验证，实际顺序为 `radars → radar_sources`，随后外键失败。现有接口测试使用内存假会话。 | 空账户在 PostgreSQL 首次应用模板成功，再次应用时复用原对象。 |
+| 公采和科研模板的评分路径错误 | `backend/app/services/saas_presets.py:99`、`backend/app/services/opportunity_evaluation.py:172`。Grants.gov 模板在入库和评分时均实际选到 `freelance-v1`。科研模板的 `academic` 雷达被评分查询排除。 | 从模板创建到抓取、入库、评分，采购和科研用例均得到预期政策规则及评分记录。 |
+| 日常操作不执行公测配额 | `backend/app/services/saas_quotas.py:115`。雷达和来源限额仅在导入模板时调用，每日分析限额没有生产调用者。 | 对手动创建、模板和实际分析任务执行账户配额，并覆盖并发和重试。 |
+| Webhook 批量通知会漏发 | `backend/app/services/webhook_dispatch.py:487`。每批最多 50 条，用投递时间作为下一批创建时间的下界。同账户首批成功即可跳过第 51 条已存在的通知。测试推送及摘要也能推进同一时间戳。 | 51 条合格通知跨批次完整送达，发送测试、摘要、出现单条失败时均不跳过待发通知。 |
+| 截止时间丢失明确的时区偏移 | `backend/app/services/opportunity_facts.py:385`。普通输入 `2026-12-31T17:00:00+08:00` 实际得到 `17:00Z`，正确值为 `09:00Z`。 | 正负偏移日期换算与 UTC 一致，过期过滤和提醒使用同一时刻。 |
+| 生产 Compose 接受仓库公开的 JWT 签名密钥 | `infra/compose.saas.yaml:29`。缺少环境配置时使用固定示例值，API 默认向所有接口发布端口，部署指南同时将这份 Compose 推荐给 VPS。后端的长度校验接受该示例值。 | 用于共享部署时缺少独立密钥应拒绝启动，本地快速启动须限制监听范围或使用独立生成的密钥。 |
+
+**其他 P2**
+
+- 10 个 URL 来源模板均采用 `single_page`。当入口为列表页时，只监测列表本身，无法从中采集详情页独有的公告与附件。按来源验证详情发现范围及去重。见 `backend/app/domains/preset_catalog.py:65`。
+- 默认 Web 来源的 MIME 白名单与运行策略取交集后排除 PDF，普通 URL 来源会在解析器前被拒绝。见 `backend/app/services/acquisition_policy.py:186`。
+- PDF 解码为所有字体合用一张字符映射，字体重用同一字形编码时会改变原文。见 `backend/app/services/pdf_parser.py:83`。
+- `USD 2-5 million` 的预算区间被解析为 2 至 5,000,000 美元。两个端点应分别为 2,000,000 和 5,000,000。见 `backend/app/services/opportunity_facts.py:471`。
+- “7 天内截止”和“30 天内截止”只传上界，服务端查询会包含已过期公告。分页和总数均需按完整时间窗口查询。见 `frontend/src/features/opportunities/OpportunityPage.tsx:264`。
+- README 快速开始默认克隆 `main`。本地 `origin/HEAD → origin/main@7751f39`，该提交没有下一步所用的 `infra/compose.saas.yaml`。公开说明应指定可用的 Beta 分支或已含该文件的发布引用。见 `README.md:100`。
+
+本地定向验证为后端 101 项通过（模拟传输及运行器，另 1 项未选），Web API 14 项通过，TypeScript 类型检查、OpenAPI 快照及 Git 空白检查通过。README 的 46 处相对链接和锚点（23 个不同目标）在候选树中均可解析。后端借用已安装依赖的 Python 环境，加载本工作树源码。首次导入的外键验证使用 SQLite 内存表与候选 ORM，PostgreSQL 迁移及首次导入、公网持续运行和真实 Webhook 送达仍待验证。
 
 ## 当前状态：Backend READY_FOR_FRONTEND；FE-G1–G4 PRODUCT ACCEPTED；INT/Release 尚未准入
 
 - 总控验收代码 `7789fac068915d1846cfcc4d266a1da95b715f5b`：G3 **ALLOW_WITH_P2**，P0/P1=0。最终提交独立 UI 回归 69/69 passed（0 retry、6.7m）；未变源码继承 23/23 unit、22/22 Rust、typecheck/Web build 与锁定离线 debug 构建。真实原生进程重开恢复，以及非空 Signals→Bookmark/Memory 搜索、Opportunity 评分/只读载荷、两类通知已读链均取得隔离数据库证据。见 [G3 验收记录](FE-001-G3-ADMISSION.md#最终产品验收2026-10-24)。下文旧待验收文字仅记录各自历史检查点。
-- G4 总控 ALLOW_WITH_P2：产品代码 `679b03210ae8710a1dc7fab697543e3cdb0cd9ad`，完整 UI 71/71、锁定 currentUser NSIS 及实际安装/启动/正常退出/重开/离线提示通过。实际安装路径与计划不同、中间向导未完整观察，详见 [G4 验收](FE-001-G4-ADMISSION.md)。G1–G3 已合并 PR #88；G4 仍是本地验收候选，尚待合并。其后由总控另签精确 post-merge main 的 INT-001；INT/Release/教程未完成或准入。Browser disabled / PLUGIN-1 deferred 不变；下文条件准入及待验收文字仅属各自历史。
+- G4 总控 ALLOW_WITH_P2：产品代码 `679b03210ae8710a1dc7fab697543e3cdb0cd9ad`，完整 UI 71/71、锁定 currentUser NSIS 及实际安装/启动/正常退出/重开/离线提示通过。实际安装路径与计划不同、中间向导未完整观察，详见 [G4 验收](FE-001-G4-ADMISSION.md)。G1–G3 已合并 PR #88。G4 已由 PR #89 合并，合并提交为 `7751f39d765aa56fa2252b0d12c1a731a4e1417e`。其后由总控另签精确 post-merge main 的 INT-001；INT/Release/教程未完成或准入。Browser disabled / PLUGIN-1 deferred 不变；下文条件准入及待验收文字仅属各自历史。
 
 - 2026-10-23 用户视觉裁定：在 FE-G3 候选中移除共享背景随鼠标移动的视差，保留原星空自主动画、旋转及 Radar/画布手势；下文 POINTER39 仅为 G2 历史验收证据，不是继续保留该效果的现行要求。此裁定不批准 G4、Integration 或 Release。
 - 2026-10-24 较早 G3 检查点（已由上方最终验收取代）：当时已观察离线演示及隔离真实账户的原生进程重开恢复；隔离后端定向 4 passed，注册/登录、空页面、Radar 创建及恢复已验证，当时尚无非空 Memory/Opportunity 原生证据。详见 [G3 记录](FE-001-G3-ADMISSION.md)；该历史检查点本身未批准 G4/Integration/Release。

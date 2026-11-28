@@ -1,10 +1,18 @@
-# FlowTracer $0 云端 10 分钟上线指南 / 10-Minute $0 Cloud Launch Runbook
+# FlowTracer 云部署指南 / Cloud deployment guide
 
-> **无需本地 Docker Desktop，0 美元上线完整 FlowTracer Web SaaS（政策 / 招投标 / 科研基金情报雷达 + 免费 Webhook 推送）。**
->
-> **English Summary:** Deploy FlowTracer Free Beta Web SaaS in ~10 minutes at **$0/month** with zero local Docker: **Cloudflare Pages** (or **Vercel**) hosts the static Vite SPA (`frontend/public/_redirects` / `frontend/vercel.json`), **Neon** (or **Supabase**) provides free PostgreSQL + `pgvector`, **Upstash** provides free TLS Redis (`rediss://`), and **Render** (or **Koyeb**) runs a single free 512 MiB Docker container via `python scripts/run_cloud_container.py` (`AUTO_MIGRATE=true`, `EMBEDDED_WORKER=true`, Celery `--pool=solo`).
+## 公测使用的 Vercel 同源部署
 
----
+[Web 公测](https://flowtracer-beta.vercel.app) 当前运行 `deda16f`（Vercel Services 同源双服务）。浏览器和 API 共用域名，`/api/*` 路由到 FastAPI，其余页面由 Vite 提供。
+
+1. 从仓库根目录导入 Vercel 项目，使用根 [vercel.json](../vercel.json) 定义的前后端双服务与两条静态定时任务（`scheduled-collect` 每 4 小时、`daily-digest` 每日 08:30 `Asia/Shanghai`）。保留前端默认的相对 API 地址。
+2. 连接支持 `pgvector` 的 Neon PostgreSQL 和 Upstash Redis。为后端提供 `DATABASE_URL_UNPOOLED` 或 `DATABASE_URL`、TLS `REDIS_URL`、独立随机 `JWT_SECRET`（≥ 32 字节）以及 `CRON_SECRET`（≥ 16 字节，用于保护 `/api/internal/schedules/*`）。首次请求在启用 `AUTO_MIGRATE` 时执行带锁迁移，当前目标为 `20261127_0012`。
+3. 部署后查看 [存活检查](https://flowtracer-beta.vercel.app/api/v1/health/live) 和 [就绪检查](https://flowtracer-beta.vercel.app/api/v1/health/ready)。自建实例使用自己的域名，确认数据库与 Redis 均就绪，再测试注册、手动采集与推送配置。
+
+默认使用模拟 AI 和向量提供方（`AI_PROVIDER=fake`）。切换真实大模型（`AI_PROVIDER=openai_compatible`）并重新部署后，可用 `Authorization: Bearer <CRON_SECRET>` 调用 `POST /api/internal/schedules/evaluate?rescore_fake=true&limit=10` 对同一批已入库原文生成新版本真模型评分对照。免费层用量和费用取决于各自账户。
+
+**English.** Import the repository root with its two-service Vercel configuration (`vercel.json`, including `scheduled-collect` and `daily-digest` static schedules). Supply the backend with a pgvector-enabled PostgreSQL URL, a TLS Redis URL, a private `JWT_SECRET`, and `CRON_SECRET` (>= 16 chars) for schedule endpoints. Auto-migration targets `20261127_0012`. Verify both health endpoints before exercising manual collection or webhook delivery. The sections below describe the alternative split deployment with a standalone backend container.
+
+## 分离部署备选方案 / Separate container and static frontend
 
 ## 0. $0 免费架构总览 / Zero-Cost Architecture
 
@@ -23,7 +31,7 @@ Render / Koyeb Free Docker Service (512 MiB RAM, 1 container)
    ├──► Neon / Supabase (Free PostgreSQL + pgvector, verified TLS)
    ├──► Upstash Redis   (Free TLS rediss://, CERT_REQUIRED)
    ├──► Free/Low-Cost OpenAI-Compatible LLM (or AI_PROVIDER=fake for instant smoke test)
-   └──► Free Webhook Alerts (飞书 / 钉钉 / 企业微信 / Slack / Discord / Generic HTTPS)
+   └──► Free Webhook Alerts (个人微信 Server酱/PushPlus / 企业微信 / 飞书 / 钉钉 / Slack / Discord / Generic HTTPS)
 ```
 
 ---
@@ -204,12 +212,12 @@ CORS_ALLOW_ORIGINS=https://<your-pages-domain>
 
 ## 7. 上线后 3 分钟真实冒烟清单 / 3-Minute Post-Deploy Smoke Checklist
 
-1. **打开前端域名**：进入登录页，确认底部状态点变绿并显示 `本机 API 已就绪` / `Local API ready` 及你的后端 API 地址。
+1. **打开前端域名**：进入登录页，确认底部状态点变绿并显示 `服务已连接`（Web 模式）或 `本机 API 已就绪`（桌面模式）。
 2. **注册账户**：切换到「注册」标签，使用邮箱和 10 位以上密码创建账户并自动进入星图。
 3. **1 键导入官方模板**：在空画布点击 **「打开官方模板库」**（或右上角 **「官方模板」**），任选 1 个中美欧/联合国政策、招投标或科研基金模板，点击 **「导入并创建雷达」**，确认星图立即出现对应 Radar 行星且显示新建/绑定来源数量。
 4. **手动触发一次采集**：点击 Radar 行星 -> **「来源与采集」** -> 点击任一来源的 **「手动采集」**，等待几秒确认状态流转至 `succeeded`（证明嵌入式 Celery Worker + Upstash Redis 正常运作）。
 5. **验收机会看板**：点击顶部 **「机会」**，测试 `立即行动 · act_now` / `人工复核 · review` / `7 天内截止` 快捷筛选，点开详情测试预算货币格式与 **「复制来源链接」/「复制行动摘要」**。
-6. **测试免费 Webhook 推送**：进入 **「设置」** -> 在 **「免费 Webhook 实时推送与每日摘要」** 选择飞书 / 钉钉 / 企业微信 / Slack / Discord，填入 HTTPS Webhook 地址 -> **「保存推送配置」**（确认界面仅展示 `https://...xxxx` 脱敏目标）-> 点击 **「发送测试推送」**，确认群聊秒收中英双语测试告警卡片！
+6. **测试免费 Webhook / 个人微信推送**：进入 **「设置」** -> 在 **「免费 Webhook 实时推送与每日摘要」** 选择个人微信（Server酱 / PushPlus）或企业微信 / 飞书 / 钉钉 / Slack / Discord，填入 HTTPS Webhook 地址 -> **「保存推送配置」**（确认界面仅展示 `https://...xxxx` 脱敏目标）-> 点击 **「发送测试推送」**，确认微信或群聊收到测试告警卡片！
 
 ---
 

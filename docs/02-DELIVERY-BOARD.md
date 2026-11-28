@@ -1,6 +1,17 @@
 # FlowTracer Alpha v0.1 交付看板
 
-## 当前阶段
+## Web 公测 · 2026-11-27/28
+
+| 交付项 | 版本与证据 |
+| --- | --- |
+| Web SaaS 功能基线 | `c41645a`，PostgreSQL 专项与回归共 103 项通过。[验收记录](CURRENT-GATE.md) |
+| 公网 Web 构建与体验打磨 | `73df045` → `22ca45c`（Vercel 同源前后端、机会页首屏排序、采集明细、星图平移/阻尼缩放、窄屏 0 横向滚动）。[体验公测](https://flowtracer-beta.vercel.app) |
+| 预设源修复与 Fetcher 加固 | `e5ea15a`：替换永久失效的 Grants.gov RSS 为官方 NSF 即将截止 RSS（线上实测 4/4 `succeeded` 并即时评分），修复 SAM.gov 重定向路径，加固 `SafeFetcher` IPv4 优先与 TLS 快速报错。 |
+| 个人微信推送与 Vercel 定时调度 | `deda16f`：新增 Server酱 / PushPlus 个人微信通道（迁移 `20261127_0012`）、Vercel `scheduled-collect` / `daily-digest` 静态调度（控制台已 Active）及真模型同批重评接口；后端 `pytest` 250/250、前端 `vitest` 43/43。 |
+| 后续公网验收 | 配置 `CRON_SECRET` 实测定时任务、接入真实 `openai_compatible` 模型对照评分、真实个人微信/群机器人送达与 SAM.gov 收尾异常排查。 |
+| 桌面 G4 | PR #89 已合并，合并提交 `7751f39`。 |
+
+## 桌面 Alpha 阶段历史快照
 
 **M0：架构初步冻结 — 已完成**
 
